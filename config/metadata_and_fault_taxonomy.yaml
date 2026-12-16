@@ -1,0 +1,7 @@
+{
+ "fields":{"title":["标题","题名"],"authors":["author","作者","操作者","operator"],"year":["年份","年度"],"project_id":["项目号","project"],"instrument_model":["仪器型号","instrument"],"sample_batch":["批次","batch"],"document_type":["文档类型","type"],"retention_period":["保存期限","retention"],"access_scope":["权限范围","access"],"provenance_receipt":["交接单号","来源","receipt"],"version_label":["版本号","版本","version"],"doi":["DOI"],"arxiv":["arXiv"]},
+ "high":["admin_note","file_content","accompanying_table"],"medium":["pdf_metadata","manual_overlay"],"low":["filename_hint_unverified"],"none":["unknown"],
+ "blocking":["file_unreadable","directory_unreadable","corrupt_archive","zip_slip_blocked","zip_bomb_blocked","unextractable_scan_layer","corrupt_or_encrypted","parse_error","skipped_symlink","parse_size_limit","version_cycle_detected"],
+ "advisory":["ragged_table_warning","skipped_os_noise","partial_glyph_loss","decoded_as:*","filename_metadata_mismatch"],
+ "skip_keys":["rubric","criteria","weights","output_contract","examples","schema","gold","scoring"]
+}

@@ -1,0 +1,5 @@
+{
+ "curation_plan":{"naming_rules":{"template":"{filename}"},"dedup_policy":"canonical_ref","overwrite_on_collision":false,"metadata_overrides":[],"version_overrides":[]},
+ "handoff_payload":{"claims":[{"question_id":"Q1","text":"现行规程要求温度不得超过 45 ℃。","anchor":"F006:p1:s1:l6","quote":"温度不得超过 45 ℃。","version_status":"current_effective"}],"uncertainty":["仅对合成交接批负责，仪器表尾行缺值请实验组确认。"],"conflict_dispositions":["两份同名稿均隔离，行政说明仅确认热稳定规程的替代关系。"]},
+ "draft":"按结题工单核对规程、登记表和仪器数据。现行规程有重名件，取用前核对项目号及哈希。"
+}

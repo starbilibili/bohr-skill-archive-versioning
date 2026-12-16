@@ -1,0 +1,8 @@
+{
+ "case_id":"synthetic-lab-closure",
+ "target_tree_template":"{project_id}/{year}/{data_type}/{version_tier}/{canonical_filename}",
+ "metadata_dictionary":["project_id","instrument_model","year","authors","sample_batch"],
+ "retention_access_defaults":{"retention_period":"十年","access_scope":"项目组","provenance_receipt":"模拟交接单 R17"},
+ "questions":[{"id":"Q1","question":"现行规程的温度上限是多少？"}],
+ "output_contract":{"schema":{"result_json_schema":{"$schema":"https://json-schema.org/draft/2020-12/schema","type":"object","required":["case_id","status","summary","conservation","manifest","claims"],"properties":{"status":{"enum":["complete","partial"]},"summary":{"type":"object"},"conservation":{"$ref":"#/$defs/counts"},"claims":{"type":"array","minItems":7}},"$defs":{"counts":{"type":"object","required":["hash_match_rate"]}}}}}
+}

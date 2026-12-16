@@ -1,0 +1,8 @@
+{
+ "roles":{"admin_version_note":"admin|version.notes|版本说明|交接单","companion_metadata_table":"companion|metadata|元数据|登记表","archive_container":"\\.(zip|tar|tar.gz|tgz)$","bibliography":"\\.bib$","research_data":"\\.(tsv|csv|xlsx|dat|raw|json)$","protocol_or_note":"protocol|note|规程|笔记"},
+ "relations":["identical_duplicate","supersedes","derived_revision","companion_supplement","name_collision_distinct_content","ambiguous_version"],
+ "canonical_priority":["non_backup","admin_primary","normalized_version","depth","relpath"],
+ "retention":["永久","十年","五年","unknown"], "access":["公开","项目组","受限","unknown"],
+ "target_tree_template":"{project_id}/{year}/{data_type}/{version_tier}/{canonical_filename}",
+ "expand_archives":true,"max_members":500,"max_bytes":100000000,"max_ratio":50
+}
