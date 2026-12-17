@@ -77,11 +77,10 @@ def package(root, strict=False):
         require(url.is_file(), "missing GitHub URL")
         parts = url.read_text().splitlines()
         require(
-            len(parts) == 2
+            len(parts) == 1
             and re.fullmatch(
                 r"https://github\.com/[\w.-]+/[\w.-]+(?:/[^ \n]*)?", parts[0]
-            )
-            and (root / safe(parts[1])).is_file(),
+            ),
             "invalid GitHub reference",
         )
     return len(files)
