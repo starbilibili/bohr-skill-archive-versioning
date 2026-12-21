@@ -74,7 +74,7 @@ class Batch:
             if c.get("question_id") == "Q1":
                 c["anchor"] = next(
                     x["anchor"]
-                    for x in lines(self.w / "chunks.jsonl")
+                    for x in lines(self.w / "chunks.json")
                     if x["text"] == c["quote"]
                     and self.get("version_graph")["statuses"][x["asset_id"]]
                     == "current_effective"

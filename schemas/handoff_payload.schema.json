@@ -1,1 +1,53 @@
-{"type":"object","properties":{"unresolved_exceptions":{"type":["array","null"]},"conflict_dispositions":{"type":["array","null"]},"retention_access_confirmations":{"type":["array","null"]},"claims":{"type":["array","null"],"items":{"type":"object","properties":{"question_id":{"type":"string"},"text":{"type":"string"},"quote":{"type":"string"},"anchor":{"type":"string"},"level":{"enum":["L1","L2","L3"]},"anchors":{"type":"array","minItems":1,"items":{"type":"string"}},"quotes":{"type":"array","minItems":1,"items":{"type":"string"}}}}},"uncertainty":{"type":["array","null"]},"contract_values":{"type":["object","null"]}}}
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "S11 handoff payload (closed)",
+  "type": "object",
+  "required": ["claims"],
+  "additionalProperties": false,
+  "properties": {
+    "unresolved_exceptions": {"type": ["array", "null"]},
+    "conflict_dispositions": {
+      "type": ["array", "null"],
+      "items": {"type": ["string", "object"]}
+    },
+    "retention_access_confirmations": {
+      "type": ["array", "null"],
+      "items": {
+        "type": "object",
+        "required": ["asset_id"],
+        "additionalProperties": false,
+        "properties": {
+          "asset_id": {"type": "string"},
+          "retention_period": {"type": "string"},
+          "access_scope": {"type": "string"},
+          "provenance_receipt": {"type": "string"}
+        }
+      }
+    },
+    "claims": {"type": ["array", "null"], "items": {"$ref": "#/$defs/claim"}},
+    "answers": {"type": ["array", "null"], "items": {"$ref": "#/$defs/claim"}},
+    "uncertainty": {"type": ["array", "null"], "items": {"type": "string"}},
+    "contract_values": {"type": ["object", "null"]}
+  },
+  "$defs": {
+    "claim": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "question_id": {"type": "string"},
+        "qid": {"type": "string"},
+        "text": {"type": "string"},
+        "answer": {"type": "string"},
+        "quote": {"type": "string"},
+        "anchor": {"type": "string"},
+        "anchors": {"type": "array", "minItems": 1, "items": {"type": "string"}},
+        "quotes": {"type": "array", "minItems": 1, "items": {"type": "string"}},
+        "level": {"enum": ["L1", "L2", "L3"]},
+        "uncertainty_level": {"enum": ["L1", "L2", "L3"]},
+        "status": {"type": "string"},
+        "version_status": {"type": "string"},
+        "asset_id": {"type": "string"}
+      }
+    }
+  }
+}

@@ -31,7 +31,7 @@ def evidence(v=None, t="unknown", anchor="", quote=""):
 
 def bodies(w):
     chunks = defaultdict(list)
-    for x in lines(w / "chunks.jsonl"):
+    for x in lines(w / "chunks.json"):
         if not x["in_references"]:
             chunks[x["asset_id"]].append(x)
     return chunks
@@ -92,7 +92,7 @@ def check_plan(v):
         check_plan(x)
 
 
-def fields(assets, chunks, plan, case):
+def fields(assets, chunks, plan, case, acc):
     records = {i: {f: evidence() for f in TAX["fields"]} for i in assets}
     warns = []
     hints = defaultdict(list)
@@ -189,11 +189,9 @@ def fields(assets, chunks, plan, case):
         ):
             continue
         byline = {x["line"]: x for x in chunks[i]}
-        for j, row in enumerate(
-            as_list(a.get("rows")), 1 if a["role"] == "bibliography" else 2
-        ):
-            if a.get("row_lines"):
-                j = a["row_lines"][j - 2]
+        row_lines = a.get("row_lines")
+        for idx, row in enumerate(as_list(a.get("rows"))):
+            j = row_lines[idx] if (row_lines and idx < len(row_lines)) else (idx + (1 if a["role"] == "bibliography" else 2))
             name = next(
                 (
                     v
@@ -267,48 +265,72 @@ def fields(assets, chunks, plan, case):
                     quote_in_text(item["value"], item["quote"]),
                     "invalid extraction " + i + " " + f,
                 )
-    for r in as_list(plan.get("metadata_overrides")):
-        i = resolve(assets, r["asset_id"])
-        f = r["field"]
-        v, t, anchor, q = r["value"], r["source_type"], r["anchor"], r["quote"]
-        src = anchor.split(":")[0]
-        prior = records[i][f]
-        require(
-            f in records[i] and v is not None and as_str(q).strip(), "invalid field"
+    for idx, r in enumerate(as_list(plan.get("metadata_overrides"))):
+        path = f"$.metadata_overrides[{idx}]"
+        try:
+            i = resolve(assets, r["asset_id"])
+            f = r["field"]
+            v, t, anchor, q = r["value"], r["source_type"], r["anchor"], r["quote"]
+            src = anchor.split(":")[0]
+            prior = records[i][f]
+        except (KeyError, TypeError, AttributeError) as exc:
+            acc.add(
+                "INVALID_OVERRIDE",
+                "invalid field " + str(exc)[:120],
+                path=path,
+                fix_hint="Use a known asset_id/field and provide value, source_type, anchor, quote.",
+            )
+            continue
+        ok = acc.check(
+            f in records[i] and v is not None and as_str(q).strip(),
+            "INVALID_FIELD",
+            "invalid field",
+            path=path,
+            fix_hint="Provide a non-null value and a verbatim quote for a known field.",
         )
         if t in ("file_content", "admin_note", "manual_overlay"):
-            require(
+            ok = acc.check(
                 (
                     src == i
                     if t == "file_content"
                     else (
-                        assets[src]["role"] == "admin_version_note"
+                        assets.get(src, {}).get("role") == "admin_version_note"
                         if t == "admin_note"
                         else bool(r.get("reason"))
                     )
                 )
-                and verify_quote(chunks[src], anchor, q)
+                and verify_quote(chunks.get(src, []), anchor, q)
                 and quote_in_text(str(v), q),
+                "UNVERIFIED_METADATA_QUOTE",
                 "unverified metadata quote",
-            )
-            require(
+                path=path,
+                fix_hint="Quote the exact source line at the anchor; the value must appear in the quote.",
+            ) and ok
+            ok = acc.check(
                 not (
                     prior["confidence"] == "high"
                     and prior["value"] != v
                     and t != "admin_note"
                     and not (f in LONG and prior["source_type"] == "admin_note")
                 ),
+                "CONFLICTING_METADATA",
                 "conflicting metadata",
-            )
+                path=path,
+                fix_hint="Do not override high-confidence evidence without an admin note.",
+            ) and ok
         else:
-            require(
+            ok = acc.check(
                 all(
                     prior[k] == r[k]
                     for k in ("value", "source_type", "anchor", "quote")
                 ),
+                "UNVERIFIED_TABLE_OR_HINT",
                 "unverified table or hint",
-            )
-        records[i][f] = evidence(v, t, anchor, q)
+                path=path,
+                fix_hint="Table/hint overrides must match the recorded evidence exactly.",
+            ) and ok
+        if ok:
+            records[i][f] = evidence(v, t, anchor, q)
     return records, warns, primaries, hints, pairs
 
 
@@ -350,8 +372,18 @@ def diff(old, new):
     return out
 
 
-def build(w, inv, plan):
+def build(w, inv, plan, acc=None):
+    if acc is None:
+        acc = ErrorAccumulator("version_metadata_audit")
     require(isinstance(plan, dict), "plan object")
+    acc.extend_from_schema_errors(
+        validate_against_contract(
+            plan,
+            load(ROOT / "schemas/curation_plan.schema.json"),
+            return_details=True,
+        ),
+        prefix_code="PLAN_SCHEMA_INVALID",
+    )
     check_plan(plan)
     for k in ("metadata_overrides", "version_overrides"):
         require(not plan.get(k) or isinstance(plan[k], list), "expected array " + k)
@@ -370,10 +402,10 @@ def build(w, inv, plan):
                 "unsupported template field",
             )
     case = load(inv["case_path"])
-    require(sha(w / "chunks.jsonl") == inv["chunks_sha256"], "chunks drift")
+    require(sha(w / "chunks.json") == inv["chunks_sha256"], "chunks drift")
     assets = {x["asset_id"]: x for x in inv["assets"]}
     chunks = bodies(w)
-    md, warns, primary, hints, pairs = fields(assets, chunks, plan, case)
+    md, warns, primary, hints, pairs = fields(assets, chunks, plan, case, acc)
     groups = defaultdict(list)
     byname = defaultdict(list)
     for i, a in assets.items():
@@ -451,20 +483,57 @@ def build(w, inv, plan):
             add(u, v, "ambiguous_version", [opposite["evidence"], why])
         else:
             add(u, v, t, why)
-    for r in as_list(plan.get("version_overrides")):
-        u, v = resolve(assets, r["from"]), resolve(assets, r["to"])
+    for idx, r in enumerate(as_list(plan.get("version_overrides"))):
+        path = f"$.version_overrides[{idx}]"
+        u, v = resolve(assets, r.get("from")), resolve(assets, r.get("to"))
         t = r.get("relation") or r.get("type")
-        require(
+        if not acc.check(
             t in (*LINKS, "companion_supplement", "ambiguous_version"),
+            "INVALID_OVERRIDE",
             "invalid override",
+            path=path,
+            fix_hint="Use supersedes, derived_revision, companion_supplement or ambiguous_version.",
+        ):
+            continue
+        try:
+            add(u, v, t, r)
+        except ValueError as exc:
+            acc.add(
+                "INVALID_VERSION_EDGE",
+                str(exc)[:200],
+                path=path,
+                fix_hint="Both endpoints must resolve to distinct known assets.",
+            )
+    try:
+        kahn(assets, edges)
+    except ValueError as exc:
+        acc.add(
+            "VERSION_CYCLE",
+            str(exc)[:200],
+            path="$.version_overrides",
+            fix_hint="Remove the cyclic supersedes/derived_revision edge; newer points to older.",
         )
-        add(u, v, t, r)
-    kahn(assets, edges)
-    for r in as_list(plan.get("version_overrides")):
-        anchor = r["anchor"]
+        raise AccumulatedValidationError(acc)
+    for idx, r in enumerate(as_list(plan.get("version_overrides"))):
+        path = f"$.version_overrides[{idx}]"
+        anchor, quote = r.get("anchor"), r.get("quote")
+        if not acc.check(
+            as_str(anchor).strip() and as_str(quote).strip(),
+            "INVALID_OVERRIDE",
+            "version override missing anchor/quote",
+            path=path,
+            fix_hint="Provide the source anchor and the verbatim replacement quote.",
+        ):
+            continue
         src = anchor.split(":")[0]
-        u, v = resolve(assets, r["from"]), resolve(assets, r["to"])
-        require(verify_quote(chunks[src], anchor, r["quote"]), "unverified version")
+        u, v = resolve(assets, r.get("from")), resolve(assets, r.get("to"))
+        acc.check(
+            verify_quote(chunks.get(src, []), anchor, quote),
+            "UNVERIFIED_VERSION",
+            "unverified version",
+            path=path,
+            fix_hint="The quote must match the source line at the anchor exactly.",
+        )
 
         def identifies(i):
             path = assets[i]["relpath"]
@@ -477,14 +546,20 @@ def build(w, inv, plan):
                 )
             )
 
-        require(
+        acc.check(
             (src == u or identifies(u)) and identifies(v),
+            "UNVERIFIED_ENDPOINTS",
             "unverified version endpoints",
+            path=path,
+            fix_hint="The quote must name both endpoints (path, filename or asset id).",
         )
         if (r.get("relation") or r.get("type")) == "supersedes":
-            require(
+            acc.check(
                 re.search("supersed|replac|替代|取代|->", r["quote"], re.I),
+                "MISSING_REPLACEMENT_EVIDENCE",
                 "missing replacement evidence",
+                path=path,
+                fix_hint="supersedes needs explicit replacement wording in the quote.",
             )
     candidates = [i for i in assets if i not in refs and version(i)]
     tokens = {
@@ -508,24 +583,47 @@ def build(w, inv, plan):
         score = len(tokens[u] & tokens[v]) / max(1, len(tokens[u] | tokens[v]))
         if not shared and score < 0.45:
             continue
+        def _would_cycle(src_node, dst_node):
+            seen_nodes = {dst_node}
+            stack_nodes = [dst_node]
+            while stack_nodes:
+                cur = stack_nodes.pop()
+                if cur == src_node:
+                    return True
+                for e in edges:
+                    if e["relation"] in LINKS and e["from"] == cur and e["to"] not in seen_nodes:
+                        seen_nodes.add(e["to"])
+                        stack_nodes.append(e["to"])
+            return False
+
         yu, yv = [
             str(md[i]["year"]["value"]) if md[i]["year"]["confidence"] == "high" else ""
             for i in (u, v)
         ]
+        heur_rel = "ambiguous_version" if ((yu and yv and yu < yv) or _would_cycle(u, v)) else "derived_revision"
         add(
             u,
             v,
-            "ambiguous_version" if yu and yv and yu < yv else "derived_revision",
+            heur_rel,
             dict(jaccard=score, shared_id=shared, versions=[version(u), version(v)]),
         )
     for name, ids in byname.items():
         for u, v in combinations(dict.fromkeys(refs.get(i, i) for i in ids), 2):
             if not any(
-                {u, v} == {e["from"], e["to"]} and e["relation"] == "supersedes"
+                {u, v} == {e["from"], e["to"]} and e["relation"] in ("supersedes", "derived_revision")
                 for e in edges
             ) or case.get("quarantine_all_collisions"):
                 add(u, v, "name_collision_distinct_content", name)
-    order = kahn(assets, edges)
+    try:
+        order = kahn(assets, edges)
+    except ValueError as exc:
+        acc.add(
+            "VERSION_CYCLE",
+            str(exc)[:200],
+            path="$.version_graph",
+            fix_hint="Resolve the detected version cycle before locking.",
+        )
+        raise AccumulatedValidationError(acc)
     statuses = {i: "retained" for i in assets}
     roots = {i: i for i in assets}
 
@@ -559,6 +657,7 @@ def build(w, inv, plan):
     lineages = defaultdict(list)
     for i in order:
         lineages["L" + root(i)].append(i)
+    acc.raise_if_errors()
     return dict(
         administrative_aliases=hints["aliases"],
         rules_sha256=digest([plan, case, RULES, TAX]),
@@ -572,7 +671,7 @@ def build(w, inv, plan):
         quarantine_required=sorted(isolated),
         version_diffs=diffs,
         lineages=[dict(lineage_id=k, members=v) for k, v in lineages.items()],
-        advisory_issues=warns,
+        advisory_issues=warns + acc.advisory_issues(),
         blocking_issues=[],
     )
 
@@ -607,9 +706,32 @@ def main():
     a = parser("plan", "review-overlay").parse_args()
     w = a.work
     p = a.plan or w / "curation_plan.json"
+    acc = ErrorAccumulator("version_metadata_audit")
     try:
         inv = inventory(w)
-        g = build(w, inv, inputs(w, p, a.review_overlay))
+        g = build(w, inv, inputs(w, p, a.review_overlay), acc)
+    except AccumulatedValidationError:
+        g = None
+    except Exception as e:
+        acc.add(
+            "PLAN_BLOCKED",
+            str(e)[:300],
+            path="$.curation_plan",
+            fix_hint="Fix the plan or workspace drift reported in the message, then re-run.",
+        )
+        g = None
+    if acc.has_errors:
+        write(
+            w / "version_graph.json",
+            dict(
+                blocking_issues=acc.blocking_issues(),
+                error_details=acc.errors,
+                fix_hints=acc.fix_hints(),
+            ),
+        )
+        print("BLOCKED", acc.to_bounded_text(1800), file=sys.stderr)
+        sys.exit(2)
+    try:
         write(
             w / "rules_lock.json",
             dict(
@@ -624,6 +746,14 @@ def main():
         raise
     write(w / "version_graph.json", g)
     trace(w, "version_metadata_audit", digest(inv), digest(g))
+    if (w / "state.json").exists():
+        from harness_core.skill_runner import StateManager
+
+        StateManager(w).record_step_ok(
+            "plan",
+            artifacts={"version_graph": "version_graph.json", "rules_lock": "rules_lock.json"},
+            next_cmd=f'python3 -B "{ROOT / "scripts/skill_runner.py"}" execute --work "$W"',
+        )
     print("relations", len(g["edges"]), "conflicts", len(g["conflicts"]))
 
 

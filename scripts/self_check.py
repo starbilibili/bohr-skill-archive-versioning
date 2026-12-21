@@ -11,7 +11,11 @@ def package(root, strict=False):
     items = list(root.rglob("*"))
     files = [p for p in items if p.is_file()]
     url = root / "GITHUB_URL.txt"
-    require(len(files) == 35 + int(url.is_file()), "package count " + str(len(files)))
+    expected = 43 + int(url.is_file())
+    require(
+        len(files) == expected and len(files) <= 50,
+        "package count " + str(len(files)),
+    )
     require(sum(p.stat().st_size for p in files) <= 2000000, "size")
     require(
         not any(
@@ -27,7 +31,7 @@ def package(root, strict=False):
                 and (
                     p.name == "LICENSE"
                     or p.suffix
-                    in (".md", ".py", ".csv", ".txt", ".tsv", ".bib", ".json", ".yaml")
+                    in (".md", ".py", ".csv", ".txt", ".bib", ".json", ".yaml", ".yml", ".tex")
                 ),
                 "extension/size " + p.name,
             )
@@ -57,8 +61,15 @@ def package(root, strict=False):
             r"^---\nname: research-archive-versioning-handoff\ndescription: [^\n]+\n---\n",
             skill,
         )
-        and 175 <= len(skill.splitlines()) <= 195
-        and len(skill) < 6000,
+        and len(skill.encode("utf8")) <= 6800
+        and "Use when" in skill
+        and "Do not use for" in skill
+        and "set -euo" not in skill
+        and not re.search(r"^cat ", skill, re.M)
+        and all(
+            "export S=" in block and "${S:-" in block
+            for block in re.findall(r"```sh\n(.*?)```", skill, re.S)
+        ),
         "SKILL format",
     )
     require(
@@ -180,6 +191,18 @@ def probe(stdlib):
         b = Batch(tmp, stdlib)
         with hazards(b) as d:
             b.start()
+            require(
+                all(
+                    p.is_file()
+                    for p in (
+                        b.w / "partial_diagnostics.json",
+                        b.w / "state.json",
+                        b.o / "final_reply_brief.md",
+                        b.o / "result.json",
+                    )
+                ),
+                "bootstrap artifacts",
+            )
             inv = b.get("archive_inventory")
             links = {
                 a["relpath"]: a["symlink_escapes_root"]
@@ -219,6 +242,10 @@ def probe(stdlib):
                     extract_pdf(d / (mode + ".pdf"), stdlib)["status"] == status, mode
                 )
             b.stage()
+            require(
+                not list(b.w.rglob("*.jsonl")) and not list(b.o.rglob("*.jsonl")),
+                "jsonl artifacts",
+            )
             require(
                 all(
                     stat.S_IMODE(p.stat().st_mode) == 0o644

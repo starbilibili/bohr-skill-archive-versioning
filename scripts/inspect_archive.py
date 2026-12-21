@@ -1,6 +1,7 @@
 """Bounded evidence views."""
 
 from common import *
+from harness_core.bounded_io import encode_cursor
 
 
 def main():
@@ -9,8 +10,9 @@ def main():
         p.add_argument("--" + n)
     for n in ("versions", "collisions", "anomalies", "include-references"):
         p.add_argument("--" + n, action="store_true")
-    for k, n in [("page", None), ("limit", 20), ("offset", 0), ("max-chars", 6000)]:
+    for k, n in [("page", None), ("limit", 20), ("offset", 0), ("max-chars", 3200)]:
         p.add_argument("--" + k, type=int, default=n)
+    p.add_argument("--cursor")
     a = p.parse_args()
     w = a.work
     inv = inventory(w)
@@ -24,7 +26,7 @@ def main():
         if not (a.file or a.table)
         or (a.file or a.table) in (r["asset_id"], r["relpath"], r.get("display_id"))
     }
-    chunks = [x for x in lines(w / "chunks.jsonl") if x["asset_id"] in sel]
+    chunks = [x for x in lines(w / "chunks.json") if x["asset_id"] in sel]
     skip = sum(not x["sha256"] for x in sel.values())
     scope = dict(
         searched_files=len(sel) - skip,
@@ -69,32 +71,59 @@ def main():
             and (not a.search or normalize(a.search) in normalize(x["text"]))
             and (not a.regex or re.search(a.regex, x["text"], re.I))
         ]
-    start = max(0, a.offset)
-    result = dict(retrieval_scope=scope, total=len(data), items=[])
+    cap = max(256, min(3200, a.max_chars))
+    lim = max(1, min(50, a.limit))
+    flags = []
+    for name in ("file", "table", "rows", "search", "regex"):
+        value = getattr(a, name)
+        if value:
+            flags += ["--" + name, shlex.quote(str(value))]
+    for name in ("versions", "collisions", "anomalies", "include_references"):
+        if getattr(a, name):
+            flags.append("--" + name.replace("_", "-"))
+    if a.page:
+        flags += ["--page", str(a.page)]
+    cmd_prefix = (
+        f'python3 -B "{ROOT / "scripts/inspect_archive.py"}" --work "$W" ' + " ".join(flags)
+    ).strip()
+    page = paginate_items(
+        data,
+        offset=max(0, a.offset),
+        limit=lim,
+        max_chars=max(256, cap - 240),
+        cursor=a.cursor,
+        cmd_prefix=cmd_prefix,
+    )
+    items = []
+    for text in page["items"]:
+        try:
+            items.append(json.loads(text))
+        except ValueError:
+            items.append(dict(preview=text, truncated=True))
+    result = dict(retrieval_scope=scope, total=page["total"], items=items)
     if not data:
         result.update(
             retrieval_diagnostics="zero matches in scope",
             suggested_relaxations=["remove file/page", "try aliases or shorter query"],
         )
-    cap = max(1, min(6000, a.max_chars - 1))
-    for x in data[start : start + max(1, min(50, a.limit))]:
-        result["items"].append(x)
-        if len(dump(result)) > cap - 60 or len(dump(result).encode()) > 1770:
-            result["items"].pop()
-            if not result["items"]:
-                result["items"].append(
-                    dict(
-                        preview=dump(x)[: min(350, max(0, (cap - 260) // 2))],
-                        truncated=True,
-                    )
-                )
-            break
-    nxt = start + len(result["items"])
-    if nxt < len(data):
-        result["next"] = f"--offset {nxt}"
-    out = dump(result)
+
+    def finalize():
+        nxt = page["offset"] + len(result["items"])
+        if nxt < page["total"]:
+            result["next"] = f"--offset {nxt}"
+            result["next_cursor"] = encode_cursor(nxt)
+            result["next_cmd"] = f"{cmd_prefix} --offset {nxt} --limit {lim} --max-chars {cap}"
+        else:
+            for key in ("next", "next_cursor", "next_cmd"):
+                result.pop(key, None)
+        return dump(result)
+
+    out = finalize()
+    while len(out) > cap and result["items"]:
+        result["items"].pop()
+        out = finalize()
     if len(out) > cap:
-        out = dump(dict(next=f"--offset {nxt}", truncated=True))[:cap]
+        out = dump(dict(next=f"--offset {page['offset']}", truncated=True))[:cap]
     trace(w, "archive_inspect", digest(inv), (out + "\n").encode())
     print(out)
 

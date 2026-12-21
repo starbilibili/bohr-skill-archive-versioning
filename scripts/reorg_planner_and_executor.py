@@ -150,8 +150,30 @@ def paths(inv, g, policy):
             target_sha256=h,
         )
         targets[unicodedata.normalize("NFKC", dest).casefold()].append(i)
-    for d, ids in targets.items():
-        if len(ids) > 1 or any(str(p) in targets for p in Path(d).parents):
+    versioned_pairs = {
+        frozenset((e["from"], e["to"]))
+        for e in g["edges"]
+        if e["relation"] in ("supersedes", "derived_revision")
+    }
+    for d, ids in list(targets.items()):
+        if len(ids) > 1:
+            all_versioned = all(
+                frozenset((a_id, b_id)) in versioned_pairs
+                and a_id not in conflicts
+                and b_id not in conflicts
+                for idx_a, a_id in enumerate(ids)
+                for b_id in ids[idx_a + 1 :]
+            )
+            if all_versioned and not case.get("quarantine_all_collisions"):
+                for pos, vid in enumerate(ids):
+                    if pos > 0:
+                        rv = rows[vid]
+                        tp = Path(rv["target_relpath"])
+                        sha8 = (rv.get("source_sha256") or "")[:8]
+                        rv["target_relpath"] = str(tp.with_name(f"{tp.stem}__{vid}__{sha8}{tp.suffix}"))
+            else:
+                conflicts.update(ids)
+        elif any(str(p) in targets for p in Path(d).parents):
             conflicts.update(ids)
     for i in sorted(conflicts):
         r = rows[i]
@@ -239,10 +261,15 @@ def manifest(inv, plan, g, log):
 def execute(w, inv, g, plan):
     stage = w / "staged_archive"
     if stage.exists():
-        require(
-            tree(stage) == expected(plan, g), "TAMPERED_TARGET_GUARD use fresh work"
-        )
-    else:
+        mf_path = w / "rollback_manifest.json"
+        if not mf_path.is_file():
+            stale_dir = mkdir(w / "_audit") / ("interrupted_stage_" + digest(now())[:8])
+            shutil.move(str(stage), str(stale_dir))
+        else:
+            require(
+                tree(stage) == expected(plan, g), "TAMPERED_TARGET_GUARD use fresh work"
+            )
+    if not stage.exists():
         mkdir(stage)
         assets = {x["asset_id"]: x for x in inv["assets"]}
         for r in plan["operations"]:
@@ -260,12 +287,12 @@ def execute(w, inv, g, plan):
         dict(r, seq=j, tx_id=tx_id, timestamp=now())
         for j, r in enumerate(plan["operations"], 1)
     ]
-    write_lines(w / "_audit/transaction_log.jsonl", log)
+    write_lines(w / "_audit/transaction_log.json", log)
     write(w / "rollback_manifest.json", manifest(inv, plan, g, log))
 
 
 def check(w, inv, g, plan):
-    log = lines(w / "_audit/transaction_log.jsonl")
+    log = lines(w / "_audit/transaction_log.json")
     tx_id = digest(plan)[:16]
     require(
         len(log) == len(plan["operations"])
@@ -339,6 +366,7 @@ def main():
     a = ap.parse_args()
     w = a.work
     inv = inventory(w)
+    acc = ErrorAccumulator("reorg_execute")
     try:
         snapshot(inv)
         g, policy = locked(w, inv)
@@ -352,7 +380,15 @@ def main():
         if a.dry_run:
             write(w / "reorg_plan.json", plan)
         else:
-            require(load(w / "reorg_plan.json") == plan, "repeat dry-run")
+            acc.check(
+                (w / "reorg_plan.json").is_file()
+                and load(w / "reorg_plan.json") == plan,
+                "REPEAT_DRY_RUN_REQUIRED",
+                "repeat dry-run",
+                path="$.reorg_plan",
+                fix_hint="Run --dry-run first and review reorg_plan.json before applying.",
+            )
+            acc.raise_if_errors()
             execute(w, inv, g, plan)
             snapshot(inv)
         trace(
@@ -361,10 +397,21 @@ def main():
             digest(g),
             digest(plan),
         )
+        if not a.dry_run and (w / "state.json").exists():
+            from harness_core.skill_runner import StateManager
+
+            StateManager(w).record_step_ok(
+                "execute",
+                artifacts={"reorg_plan": "reorg_plan.json"},
+                next_cmd=f'python3 -B "{ROOT / "scripts/reorg_planner_and_executor.py"}" --work "$W" --rollback-verify',
+            )
         print(
             "planned" if a.dry_run else "applied",
             Counter(r["action"] for r in plan["operations"]),
         )
+    except AccumulatedValidationError:
+        print("BLOCKED", acc.to_bounded_text(1800), file=sys.stderr)
+        sys.exit(2)
     except Exception as e:
         if a.rollback_verify:
             write(

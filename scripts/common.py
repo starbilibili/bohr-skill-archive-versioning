@@ -10,6 +10,35 @@ from contextlib import contextmanager
 
 ROOT = Path(__file__).resolve().parents[1]
 
+from harness_core.common_schema import (
+    DEFAULT_FALLBACK_SCHEMA,
+    KEYS,
+    TYPES,
+    WRAPS,
+    build_schema_placeholder,
+    deref,
+    discover_output_contract,
+    property_specs,
+    prune_closed,
+    schema_choices,
+    validate_against_contract,
+)
+from harness_core.common_schema import status_of as _core_status_of
+from harness_core.error_accumulator import AccumulatedValidationError, ErrorAccumulator
+from harness_core.bounded_io import (
+    BRIEF_MAX_CHARS,
+    BRIEF_MAX_TOKENS,
+    HARD_MAX_CHARS,
+    compile_final_reply_brief,
+    estimate_tokens,
+    md_bullets,
+    md_table,
+    paginate_items,
+    read_records,
+    set_batch_roots,
+    write_json_records,
+)
+
 
 def as_dict(v):
     return v if isinstance(v, dict) else {}
@@ -98,7 +127,7 @@ def load(p):
 
 
 def lines(p):
-    return [json.loads(l) for l in readable(p).read_text().splitlines() if l]
+    return read_records(p)
 
 
 def chmod(p, m):
@@ -169,11 +198,11 @@ def publish(src, dst, h):
 
 
 def write_lines(p, rows):
-    write(p, "".join(dump(x) + "\n" for x in rows))
+    write(p, json.dumps(list(rows), ensure_ascii=False, indent=2) + "\n")
 
 
 def trace(w, tool, inputs, outputs, **extra):
-    p = w / "tool_trace.jsonl"
+    p = w / "tool_trace.json"
     row = dict(
         tool=tool,
         timestamp=now(),
@@ -182,7 +211,7 @@ def trace(w, tool, inputs, outputs, **extra):
         replay_cmd=shlex.join(["python3", "-B", *sys.argv]),
         **extra,
     )
-    write_lines(p, (lines(p) if p.exists() else []) + [row])
+    write_lines(p, (read_records(p) if p.exists() else []) + [row])
 
 
 class BatchParser(argparse.ArgumentParser):
@@ -193,6 +222,7 @@ class BatchParser(argparse.ArgumentParser):
             path = getattr(opts, name, None)
             if path:
                 _batch_roots.add(absolute(path))
+        set_batch_roots(*_batch_roots)
         # Resolve the roots together, independent of argument order. During
         # replay keep auxiliary paths intact until inventory() registers the
         # input and output roots and readable() can check every component.
@@ -240,6 +270,7 @@ def inventory(w):
     roots = (Path(inv["input"]), w, Path(inv["output"]))
     separate(*roots)
     _batch_roots.update(roots)
+    set_batch_roots(*roots)
     require(all(absolute(p) == p for p in roots), "batch root changed")
     return inv
 
@@ -250,16 +281,27 @@ def config(n):
 
 RULES = config("archive_and_version_rules.yaml")
 TAX = config("metadata_and_fault_taxonomy.yaml")
+REF_HEADING = re.compile(
+    r"^(?:references(?:\s+and\s+notes)?|bibliography|works\s+cited|literature\s+cited|参考文献|参考书目|引用文献)[:：]?$",
+    re.I,
+)
 BODY_HEADING = re.compile(
-    r"^(?:appendix|appendices|supplement(?:ary)?|acknowledg(?:e)?ments?|data availability|methods|results|discussion|conclusions?|附录|补充材料|致谢|方法|结果)(?:\b|[一二三四A-Z])",
+    r"^(?:appendix|appendices|supplement(?:ary)?|acknowledg(?:e)?ments?|author\s+contributions|funding|competing\s+interests|ethics(?:\s+statement)?|declaration|data\s+availability|code\s+availability|methods|results|discussion|conclusions?|附录|补充材料|致谢|作者贡献|基金(?:资助)?|利益冲突|伦理声明|方法|结果|讨论|结论)(?:\b|[一二三四A-Z0-9]|$)",
     re.I,
 )
 
 
 def leaves_references(title, line):
+    if not BODY_HEADING.match(title):
+        return False
+    stripped = line.lstrip()
+    is_explicit_heading = bool(
+        re.match(r"^(?:#{1,6}\s+|\\(?:sub)*section\*?\{)", stripped)
+    )
+    if is_explicit_heading and not re.search(r"https?://|doi\b|10\.\d{4,}/", line, re.I):
+        return len(line) <= 120
     return bool(
-        BODY_HEADING.match(title)
-        and len(line) <= 80
+        len(line) <= 80
         and not re.search(
             r"[。.:：]$|https?://|doi\b|10\.\d{4,}/|(?:19|20)\d{2}", line, re.I
         )
@@ -344,14 +386,16 @@ def md5(b):
 
 
 def empty_key(data):
-    ref = re.search(rb"/Encrypt\s+(\d+)\s+\d+\s+R", data)[1]
-    enc = next(
-        values(
-            pdf_tokens(
-                re.search(rb"\b" + ref + rb"\s+\d+\s+obj\b(.*?)endobj", data, re.S)[1]
-            )
-        )
-    )
+    m_ref = re.search(rb"/Encrypt\s+(\d+)\s+\d+\s+R", data)
+    if m_ref:
+        ref = m_ref[1]
+        m_obj = re.search(rb"\b" + ref + rb"\s+\d+\s+obj\b(.*?)endobj", data, re.S)
+        require(m_obj is not None, "missing encrypt object")
+        enc = next(values(pdf_tokens(m_obj[1])))
+    else:
+        m_inline = re.search(rb"/Encrypt\s*(<<.*?>>)", data, re.S)
+        require(m_inline is not None, "missing encrypt dict")
+        enc = next(values(pdf_tokens(m_inline[1])))
     fid = next(values(pdf_tokens(data.split(b"/ID", 1)[1])))[0]
     rev = enc["/R"]
     require(rev in (2, 3) and enc["/Filter"] == "/Standard", "unsupported encryption")
@@ -574,7 +618,7 @@ def pdf_boxes(rect, quads):
 
 
 def parse_pdf(data, path, stdlib):
-    if b"%PDF-" not in data[:1024] or b"%%EOF" not in data[-2048:]:
+    if b"%PDF-" not in data[:1024] or b"%%EOF" not in data[-65536:]:
         raise ValueError("truncated_pdf")
     key = empty_key(data) if re.search(rb"/Encrypt\b", data) else None
     budget = 64000000
@@ -1015,8 +1059,46 @@ def bibliography(s):
             yield {**row, "file": f.split(":")[-2] if f.count(":") >= 2 else f}
 
 
-def body_chunks(a, pages):
-    refs = False
+def ris_records(s):
+    records = []
+    cur = {}
+    last_key = None
+    tag_map = {
+        "TI": "title", "T1": "title",
+        "AU": "authors", "A1": "authors",
+        "PY": "year", "Y1": "year",
+        "DO": "doi",
+        "JO": "journal", "JF": "journal", "T2": "journal",
+        "L1": "file", "UR": "url",
+    }
+    for raw_line in s.splitlines():
+        m = re.match(r"^([A-Z0-9]{2})\s{1,2}-\s*(.*)$", raw_line)
+        if m:
+            tag, val = m.group(1), m.group(2).strip()
+            if tag == "ER":
+                if cur:
+                    records.append(cur)
+                    cur = {}
+                last_key = None
+                continue
+            key = tag_map.get(tag, tag.lower())
+            if tag in ("PY", "Y1"):
+                ym = re.search(r"(?:19|20)\d{2}", val)
+                val = ym.group(0) if ym else val
+            if key == "authors" and key in cur:
+                cur[key] = cur[key] + "; " + val
+            else:
+                cur[key] = val
+            last_key = key
+        elif last_key and raw_line.startswith(("  ", "\t")) and raw_line.strip():
+            cur[last_key] = (cur.get(last_key, "") + " " + raw_line.strip()).strip()
+    if cur:
+        records.append(cur)
+    return records
+
+
+def body_chunks(a, pages, force_refs=False):
+    refs = bool(force_refs)
     fence = False
     section = 0
     for page, ls in pages:
@@ -1030,9 +1112,9 @@ def body_chunks(a, pages):
             title = re.sub(
                 r"^(?:#+\s*|\d+[.)]?\s+|\\(?:sub)*section\*?\{)", "", t
             ).strip("} *")
-            if re.fullmatch(
-                r"(references|bibliography|works cited|参考文献)[:：]?", title, re.I
-            ):
+            if force_refs:
+                refs = True
+            elif REF_HEADING.fullmatch(title):
                 refs = True
             elif leaves_references(title, t):
                 refs = False
@@ -1077,17 +1159,30 @@ def read_asset(p, a, stdlib):
                 csv.reader(io.StringIO(s), delimiter="," if ext == ".csv" else "\t")
             )
             if data:
+                hdr = data[0]
                 a["ragged_rows"] = [
-                    dict(row=i, actual=len(row), expected=len(data[0]))
+                    dict(row=i, actual=len(row), expected=len(hdr))
                     for i, row in enumerate(data[1:], 2)
-                    if len(row) != len(data[0])
+                    if len(row) != len(hdr)
                 ]
                 if a["ragged_rows"]:
                     a["issues"].append("ragged_table_warning")
-                a["rows"] = [dict(zip(data[0], r)) for r in data[1:]]
+                rows_parsed = []
+                for r in data[1:]:
+                    rec = dict(zip(hdr, r))
+                    if len(r) > len(hdr):
+                        rec["_extra"] = r[len(hdr):]
+                    rows_parsed.append(rec)
+                a["rows"] = rows_parsed
+                a["row_lines"] = list(range(2, 2 + len(rows_parsed)))
                 s = "\n".join(" | ".join(c.replace("\n", " ") for c in r) for r in data)
         elif ext == ".bib":
             a["rows"] = list(bibliography(s))
+            a["row_lines"] = list(range(1, 1 + len(a["rows"])))
+            s = "\n".join(dump(x) for x in a["rows"])
+        elif ext == ".ris":
+            a["rows"] = ris_records(s)
+            a["row_lines"] = list(range(1, 1 + len(a["rows"])))
             s = "\n".join(dump(x) for x in a["rows"])
         elif ext in (".md", ".markdown") and a["role"] in (
             "admin_version_note",
@@ -1114,6 +1209,28 @@ def read_asset(p, a, stdlib):
                         a["rows"].append(dict(zip(header, cells(x))))
                         a["row_lines"].append(j)
                     break
+        elif ext in (".jsonl", ".ndjson"):
+
+            def filtered_jl(obj):
+                if isinstance(obj, dict):
+                    return {
+                        k: filtered_jl(v)
+                        for k, v in obj.items()
+                        if k.lower() not in TAX["skip_keys"]
+                    }
+                if isinstance(obj, list):
+                    return [filtered_jl(v) for v in obj]
+                return obj
+
+            items = [
+                filtered_jl(json.loads(ln))
+                for ln in s.splitlines()
+                if ln.strip()
+            ]
+            a["rows"] = [r for r in items if isinstance(r, dict)]
+            if a["rows"]:
+                a["row_lines"] = list(range(1, 1 + len(a["rows"])))
+            s = "\n".join(dump(x) for x in items)
         elif ext == ".json":
 
             def filtered(obj):
@@ -1127,13 +1244,40 @@ def read_asset(p, a, stdlib):
                     return [filtered(v) for v in obj]
                 return obj
 
+            def normalize_csl(rec):
+                if not isinstance(rec, dict):
+                    return rec
+                out = dict(rec)
+                if "issued" in rec and isinstance(rec["issued"], dict):
+                    parts = as_list(rec["issued"].get("date-parts"))
+                    if parts and isinstance(parts[0], list) and parts[0]:
+                        out.setdefault("year", str(parts[0][0]))
+                if "container-title" in rec and "journal" not in out:
+                    ct = rec["container-title"]
+                    out["journal"] = ct[0] if isinstance(ct, list) and ct else ct
+                if "author" in rec and isinstance(rec["author"], list) and "authors" not in out:
+                    names_list = []
+                    for au in rec["author"]:
+                        if isinstance(au, dict):
+                            full = " ".join(x for x in (au.get("given"), au.get("family")) if x) or au.get("literal", "")
+                            if full:
+                                names_list.append(full)
+                        elif isinstance(au, str):
+                            names_list.append(au)
+                    if names_list:
+                        out["authors"] = "; ".join(names_list)
+                if "DOI" in rec and "doi" not in out:
+                    out["doi"] = rec["DOI"]
+                return out
+
             data = filtered(json.loads(s))
             s = dump(data)
-            a["rows"] = [r for r in as_list(data) if isinstance(r, dict)]
+            raw_list = as_list(data) or (as_list(data.get("items")) if isinstance(data, dict) and isinstance(data.get("items"), list) else [])
+            a["rows"] = [normalize_csl(r) for r in raw_list if isinstance(r, dict)]
             if a["rows"]:
                 s = "\n".join(dump(x) for x in a["rows"])
                 a["row_lines"] = list(range(1, 1 + len(a["rows"])))
-            if isinstance(data, dict):
+            elif isinstance(data, dict):
                 s = "\n".join(
                     f"{k}: {v}" for k, v in data.items() if k not in TAX["skip_keys"]
                 )
@@ -1142,193 +1286,22 @@ def read_asset(p, a, stdlib):
 
             s = html.unescape(re.sub("<[^>]*>", "\n", s))
         pages = [(1, s.splitlines())]
-    return list(body_chunks(a["asset_id"], pages))
-
-
-WRAPS = (
-    "schema",
-    "json_schema",
-    "output_schema",
-    "result_schema",
-    "result_json",
-    "response_schema",
-    "result_json_schema",
-)
-TYPES = {
-    "object": dict,
-    "array": list,
-    "string": str,
-    "boolean": bool,
-    "integer": int,
-    "number": (int, float),
-    "null": type(None),
-}
-KEYS = set(
-    "type properties required enum const nullable anyOf oneOf allOf items additionalProperties $schema $defs definitions $ref pattern minimum maximum minItems maxItems minLength maxLength title default description examples format".split()
-)
+    return list(body_chunks(a["asset_id"], pages, force_refs=(a.get("role") == "bibliography")))
 
 
 def contract(case):
-    v = case.get("output_contract")
-    notes = []
-    for _ in range(16):
-        if isinstance(v, str):
-            try:
-                v = json.loads(v)
-            except ValueError:
-                break
-        if not isinstance(v, dict) or not v:
-            break
-        inner = None
-        for k in WRAPS:
-            x = v.get(k)
-            if isinstance(x, str) and x.lstrip().startswith("{"):
-                try:
-                    x = json.loads(x)
-                except ValueError:
-                    continue
-            if isinstance(x, dict) and set(x) & (KEYS | set(WRAPS)):
-                inner = x
-                break
-        if inner is not None:
-            v = inner
-            continue
-        if set(v) == {"result_json"} and v["result_json"] == "result.json":
-            break
-        if (
-            "properties" in v
-            or "$ref" in v
-            or v.get("type") == "object"
-            or "anyOf" in v
-            or "oneOf" in v
-        ):
-            return v, notes
-        props = {
-            k: {"type": t} for k, t in v.items() if isinstance(t, str) and t in TYPES
-        }
-        if props:
-            return (
-                dict(
-                    type="object", properties=props, required=as_list(v.get("required"))
-                ),
-                notes,
-            )
-        break
-    if v:
-        notes.append("text_spec: review original instructions")
-    return load(ROOT / "schemas/result_fallback.schema.json"), notes
-
-
-def deref(s, root):
-    seen = set()
-    while "$ref" in s:
-        ref = s["$ref"]
-        require(ref.startswith("#/") and ref not in seen, "unsupported reference")
-        seen.add(ref)
-        item = root
-        for k in ref[2:].split("/"):
-            item = item[k.replace("~1", "/").replace("~0", "~")]
-        s = {**item, **{k: v for k, v in s.items() if k != "$ref"}}
-    return s
-
-
-def validate_against_contract(value, schema, notes=None):
-    def validate(v, s, path):
-        if isinstance(s, bool):
-            return [] if s else [path + " prohibited"]
-        s = deref(s, schema)
-        if notes is not None:
-            for k in sorted(set(s) - KEYS):
-                if "annotation " + k not in notes:
-                    notes.append("annotation " + k)
-        if v is None and s.get("nullable"):
-            return []
-        errors = []
-        for key in ("anyOf", "oneOf", "allOf"):
-            if key in s:
-                xs = [not validate(v, b, path) for b in s[key]]
-                if not dict(anyOf=any(xs), oneOf=sum(xs) == 1, allOf=all(xs))[key]:
-                    errors.append(path + " " + key)
-        if "enum" in s and v not in s["enum"] or "const" in s and v != s["const"]:
-            errors.append(path + " enum/const")
-        ty = s.get("type")
-        if ty and not any(
-            t in TYPES
-            and isinstance(v, TYPES[t])
-            and not (isinstance(v, bool) and t in ("number", "integer"))
-            for t in (ty if isinstance(ty, list) else [ty])
-        ):
-            return errors + [path + " type"]
-        if isinstance(v, dict):
-            props = as_dict(s.get("properties"))
-            errors.extend(
-                path + "." + k + " required"
-                for k in as_list(s.get("required"))
-                if k not in v
-            )
-            for k, x in v.items():
-                child = props[k] if k in props else s.get("additionalProperties", True)
-                if child is not True:
-                    errors += validate(x, child, path + "." + k)
-        elif isinstance(v, list) and "items" in s:
-            for i, x in enumerate(v):
-                errors += validate(x, s["items"], path + f"[{i}]")
-        if isinstance(v, str) and s.get("pattern") and not re.search(s["pattern"], v):
-            errors.append(path + " pattern")
-        if isinstance(v, (str, list, int, float)):
-            n = len(v) if isinstance(v, (str, list)) else v
-            low, high = (
-                ("minLength", "maxLength")
-                if isinstance(v, str)
-                else (
-                    ("minItems", "maxItems")
-                    if isinstance(v, list)
-                    else ("minimum", "maximum")
-                )
-            )
-            if (low in s and n < s[low]) or (high in s and n > s[high]):
-                errors.append(path + " bounds")
-        return errors
-
-    return validate(value, schema, "$")
+    return discover_output_contract(
+        case, fallback_schema=load(ROOT / "schemas/result_fallback.schema.json")
+    )
 
 
 def status_of(schema, success):
-    root = deref(schema, schema)
-    props = as_dict(root.get("properties"))
-    if "status" not in props and root.get("additionalProperties") is False:
+    state = _core_status_of(schema, success)
+    if state is not None:
+        return state
+    if not list(property_specs(schema, "status")):
         return None
-    s = deref(as_dict(props.get("status")), schema)
-    words = (
-        (
-            "complete",
-            "completed",
-            "ok",
-            "success",
-            "succeeded",
-            "done",
-            "完成",
-            "已完成",
-        )
-        if success
-        else (
-            "partial",
-            "incomplete",
-            "partial_success",
-            "in_progress",
-            "degraded",
-            "failed",
-            "部分完成",
-            "未完成",
-        )
-    )
-    choices = as_list(s.get("enum"))[:]
-    for branch in as_list(s.get("anyOf")) + as_list(s.get("oneOf")):
-        b = deref(branch, schema)
-        choices.extend(as_list(b.get("enum")))
-        if "const" in b:
-            choices.append(b["const"])
-    return next((x for x in choices if str(x).lower() in words), words[0])
+    return "complete" if success else "partial"
 
 
 def with_status(obj, schema, success):
@@ -1341,9 +1314,306 @@ def with_status(obj, schema, success):
 
 def downgrade(obj, schema, errors):
     result = with_status(obj, schema, False)
-    for k in ("uncertainty", "change_records"):
-        if isinstance(result.get(k), list):
-            result[k] = result[k] + [
-                "blocking_issues " + str(e)[:250] for e in errors[:20]
-            ]
-    return result
+    msgs = ["blocking_issues " + str(e)[:250] for e in errors[:20]]
+    if isinstance(result.get("uncertainty"), list):
+        result["uncertainty"] = result["uncertainty"] + msgs
+    elif list(property_specs(schema, "uncertainty")):
+        result["uncertainty"] = msgs or ["blocking_issues detected"]
+    return prune_closed(result, schema, schema)
+
+
+RESULT_SIZE_BUDGET = 72000
+
+
+def _bounded_text(s, limit=140):
+    t = str(s or "")
+    return t if len(t) <= limit else (t[: max(0, limit - 3)] + "...")
+
+
+def _array_min_items(schema, key):
+    for sub in property_specs(schema, key):
+        d = deref(sub, schema)
+        if isinstance(d, dict) and isinstance(d.get("minItems"), int):
+            return max(0, d["minItems"])
+    return 0
+
+
+def _bounded_quote_preserving_value(quote_s, val_s, limit=180):
+    t = str(quote_s or "")
+    if len(t) <= limit:
+        return t
+    v = str(val_s or "")
+    if v and v in t:
+        pos = t.find(v)
+        start = max(0, pos - 40)
+        end = min(len(t), start + limit - 6)
+        snippet = t[start:end]
+        return ("..." if start > 0 else "") + snippet + ("..." if end < len(t) else "")
+    return _bounded_text(t, limit)
+
+
+def compress_result(full_obj, schema, notes=None, budget=RESULT_SIZE_BUDGET):
+    """Two-tier lossless/bounded-fidelity compressor keeping result <= 72,000 B without zeroing arrays."""
+    raw_bytes = len(dump(full_obj).encode("utf-8"))
+    if raw_bytes <= budget:
+        return full_obj, None
+
+    full_copy = json.loads(dump(full_obj))
+    full_sha = digest(full_copy)
+    obj = json.loads(dump(full_obj))
+
+    def _size(d):
+        return len(dump(d).encode("utf-8"))
+
+    def _attach_meta(d, tier, omitted):
+        notice = "Bounded projection applied; full output archived at _index/result_full.json."
+        if isinstance(d.get("uncertainty"), list) and notice not in d["uncertainty"]:
+            d["uncertainty"] = list(d["uncertainty"]) + [notice]
+        if schema.get("additionalProperties", True) is not False or list(property_specs(schema, "compression")):
+            d["compression"] = {
+                "tier": tier,
+                "full_result": "_index/result_full.json",
+                "full_sha256": full_sha,
+                "full_bytes": raw_bytes,
+                "budget_bytes": budget,
+                "omitted_counts": omitted,
+            }
+
+    # Tier-1: structural lossless/low-loss compaction (deduplicate mirrored blobs, drop empty none-confidence placeholders)
+    omitted = {}
+    if isinstance(obj.get("inventory"), list):
+        obj["inventory"] = [
+            {
+                k: v
+                for k, v in a.items()
+                if k in ("asset_id", "relpath", "role", "sha256", "issues", "parent_archive_id", "size")
+            }
+            if isinstance(a, dict)
+            else a
+            for a in obj["inventory"]
+        ]
+    if isinstance(obj.get("change_records"), list):
+        obj["change_records"] = [
+            {
+                k: v
+                for k, v in r.items()
+                if k in ("asset_id", "action", "source_relpath", "target_relpath", "canonical_ref", "parent_archive_id")
+            }
+            if isinstance(r, dict)
+            else r
+            for r in obj["change_records"]
+        ]
+    vg = obj.get("version_graph")
+    if isinstance(vg, dict):
+        if isinstance(vg.get("version_diffs"), list):
+            compact_diffs = []
+            for d in vg["version_diffs"]:
+                if not isinstance(d, dict):
+                    compact_diffs.append(d)
+                    continue
+                ch = as_list(d.get("changes"))
+                compact_diffs.append(
+                    dict(
+                        edge=d.get("edge"),
+                        hunk_count=len(ch),
+                        changes=[
+                            {
+                                "op": c.get("op"),
+                                "old_count": len(as_list(c.get("old"))),
+                                "new_count": len(as_list(c.get("new"))),
+                                "sample_old": [_bounded_text(x, 80) for x in as_list(c.get("old"))[:1]],
+                                "sample_new": [_bounded_text(x, 80) for x in as_list(c.get("new"))[:1]],
+                            }
+                            if isinstance(c, dict)
+                            else c
+                            for c in ch[:3]
+                        ],
+                    )
+                )
+            vg["version_diffs"] = compact_diffs
+        if isinstance(vg.get("metadata_records"), dict):
+            for aid, rec in list(vg["metadata_records"].items()):
+                if not isinstance(rec, dict):
+                    continue
+                compact_rec = {}
+                for f, ev in rec.items():
+                    if isinstance(ev, dict):
+                        if not ev.get("value") and ev.get("confidence") == "none":
+                            continue
+                        ev_copy = dict(ev)
+                        if "quote" in ev_copy:
+                            ev_copy["quote"] = _bounded_quote_preserving_value(ev_copy["quote"], ev_copy.get("value"), 180)
+                        compact_rec[f] = ev_copy
+                    else:
+                        compact_rec[f] = ev
+                vg["metadata_records"][aid] = compact_rec
+    if isinstance(obj.get("metadata_records"), dict) and isinstance(vg, dict) and isinstance(vg.get("metadata_records"), dict):
+        # Avoid storing full verbose evidence twice when version_graph already carries it
+        obj["metadata_records"] = {
+            aid: {
+                f: (ev.get("value") if isinstance(ev, dict) else ev)
+                for f, ev in rec.items()
+            }
+            if isinstance(rec, dict)
+            else rec
+            for aid, rec in vg["metadata_records"].items()
+        }
+
+    _attach_meta(obj, "L1_structural", omitted)
+    obj = prune_closed(obj, schema, schema)
+    if _size(obj) <= budget and not validate_against_contract(obj, schema, notes):
+        return obj, full_copy
+
+    # Tier-2: salience-ranked array compaction (never zero out non-empty arrays)
+    priority_ids = set()
+    for ex in as_list(full_copy.get("exceptions")):
+        if isinstance(ex, dict) and ex.get("asset_id"):
+            priority_ids.add(ex["asset_id"])
+    for cf in as_list(full_copy.get("conflicts")):
+        if isinstance(cf, dict):
+            for k in ("from", "to", "asset_id"):
+                if cf.get(k):
+                    priority_ids.add(cf[k])
+    if isinstance(full_copy.get("version_graph"), dict):
+        for e in as_list(full_copy["version_graph"].get("edges")):
+            if isinstance(e, dict) and e.get("relation") in ("supersedes", "derived_revision", "ambiguous_version"):
+                if e.get("from"):
+                    priority_ids.add(e["from"])
+                if e.get("to"):
+                    priority_ids.add(e["to"])
+    for c in as_list(full_copy.get("claims")):
+        if isinstance(c, dict):
+            for anc in as_list(c.get("anchors")):
+                if isinstance(anc, str) and ":" in anc:
+                    priority_ids.add(anc.split(":")[0])
+
+    def _salience_key(item):
+        if not isinstance(item, dict):
+            return (1, "")
+        aid = item.get("asset_id") or item.get("from") or ""
+        issues = as_list(item.get("issues"))
+        act = str(item.get("action") or item.get("relation") or "")
+        is_hi = (
+            bool(issues)
+            or act in ("QUARANTINE_CONFLICT", "SKIP_EXCEPTION", "supersedes", "derived_revision", "ambiguous_version")
+            or aid in priority_ids
+        )
+        return (0 if is_hi else 1, str(aid))
+
+    def _shrink_list(items, cap, min_keep=1):
+        if not items:
+            return items, 0
+        target = max(min_keep, min(len(items), cap))
+        if target >= len(items):
+            return items, 0
+        ranked = sorted(enumerate(items), key=lambda p: (_salience_key(p[1]), p[0]))
+        chosen_idx = sorted(idx for idx, _ in ranked[:target])
+        return [items[i] for i in chosen_idx], len(items) - target
+
+    base_obj = json.loads(dump(obj))
+    for ratio in (0.75, 0.55, 0.35, 0.22, 0.14, 0.08, 0.04, 0.02):
+        cand = json.loads(dump(base_obj))
+        step_omitted = {}
+        # First trim auxiliary arrays before touching core manifest
+        aux_keys = ("inventory", "change_records", "sources")
+        if ratio <= 0.35:
+            aux_keys = ("inventory", "change_records", "sources", "manifest", "exceptions", "conflicts")
+        for arr_key in aux_keys:
+            arr = cand.get(arr_key)
+            if isinstance(arr, list) and arr:
+                floor = max(1, _array_min_items(schema, arr_key))
+                cap = max(floor, int(len(arr) * ratio))
+                if arr_key in ("exceptions", "conflicts") and ratio >= 0.22:
+                    cap = len(arr)
+                kept, drop_n = _shrink_list(arr, cap, min_keep=floor)
+                cand[arr_key] = kept
+                if drop_n:
+                    step_omitted[arr_key] = drop_n
+
+        cvg = cand.get("version_graph")
+        if isinstance(cvg, dict):
+            for vg_key in ("version_diffs", "edges", "duplicate_groups"):
+                arr = cvg.get(vg_key)
+                if isinstance(arr, list) and arr:
+                    cap = max(1, int(len(arr) * ratio))
+                    kept, drop_n = _shrink_list(arr, cap, min_keep=1)
+                    cvg[vg_key] = kept
+                    if drop_n:
+                        step_omitted[f"version_graph.{vg_key}"] = drop_n
+            if isinstance(cvg.get("lineages"), dict) and len(cvg["lineages"]) > 1:
+                lin_items = list(cvg["lineages"].items())
+                keep_n = max(1, int(len(lin_items) * ratio))
+                if keep_n < len(lin_items):
+                    cvg["lineages"] = dict(lin_items[:keep_n])
+                    step_omitted["version_graph.lineages"] = len(lin_items) - keep_n
+            if isinstance(cvg.get("metadata_records"), dict) and ratio <= 0.55:
+                md_dict = cvg["metadata_records"]
+                keep_ids = [k for k in md_dict if k in priority_ids] or list(md_dict.keys())[:1]
+                max_md = max(1, int(len(md_dict) * ratio))
+                chosen_ids = list(dict.fromkeys(keep_ids + list(md_dict.keys())))[:max_md]
+                if len(chosen_ids) < len(md_dict):
+                    step_omitted["version_graph.metadata_records"] = len(md_dict) - len(chosen_ids)
+                    cvg["metadata_records"] = {k: md_dict[k] for k in chosen_ids}
+                    if "metadata_records" in cand and isinstance(cand["metadata_records"], dict):
+                        cand["metadata_records"] = {
+                            k: cand["metadata_records"][k]
+                            for k in chosen_ids
+                            if k in cand["metadata_records"]
+                        }
+            if ratio <= 0.14:
+                if isinstance(cvg.get("statuses"), dict) and len(cvg["statuses"]) > 20:
+                    st_dict = cvg["statuses"]
+                    keep_st = {k: v for k, v in st_dict.items() if k in priority_ids}
+                    for k, v in st_dict.items():
+                        if len(keep_st) >= max(5, int(len(st_dict) * ratio)):
+                            break
+                        keep_st.setdefault(k, v)
+                    step_omitted["version_graph.statuses"] = len(st_dict) - len(keep_st)
+                    cvg["statuses"] = keep_st
+                if isinstance(cvg.get("canonical_ref"), dict) and len(cvg["canonical_ref"]) > 10:
+                    cr = cvg["canonical_ref"]
+                    keep_cr = dict(list(cr.items())[: max(1, int(len(cr) * ratio))])
+                    step_omitted["version_graph.canonical_ref"] = len(cr) - len(keep_cr)
+                    cvg["canonical_ref"] = keep_cr
+
+        if ratio <= 0.14 and isinstance(cand.get("claims"), list) and len(cand["claims"]) > max(1, _array_min_items(schema, "claims")):
+            claims_list = cand["claims"]
+            qa_claims = [c for c in claims_list if isinstance(c, dict) and c.get("question_id")]
+            dim_claims = [c for c in claims_list if not (isinstance(c, dict) and c.get("question_id"))]
+            floor_c = max(1, _array_min_items(schema, "claims"))
+            kept_claims = qa_claims + dim_claims[: max(0, max(floor_c - len(qa_claims), int(len(dim_claims) * ratio)))]
+            if len(kept_claims) < len(claims_list):
+                step_omitted["claims"] = len(claims_list) - len(kept_claims)
+                cand["claims"] = kept_claims
+
+        if ratio <= 0.08 and isinstance(cand.get("uncertainty"), list) and len(cand["uncertainty"]) > 12:
+            step_omitted["uncertainty"] = len(cand["uncertainty"]) - 10
+            cand["uncertainty"] = cand["uncertainty"][:10]
+        if ratio <= 0.08 and isinstance(cand.get("advisory_issues"), list) and len(cand["advisory_issues"]) > 12:
+            step_omitted["advisory_issues"] = len(cand["advisory_issues"]) - 10
+            cand["advisory_issues"] = cand["advisory_issues"][:10]
+
+        _attach_meta(cand, "L2_tiered", step_omitted)
+        cand = prune_closed(cand, schema, schema)
+        if _size(cand) <= budget and not validate_against_contract(cand, schema, notes):
+            return cand, full_copy
+
+    cand = json.loads(dump(base_obj))
+    for arr_key in ("inventory", "change_records", "sources", "manifest", "exceptions", "conflicts", "claims"):
+        arr = cand.get(arr_key)
+        if isinstance(arr, list) and arr:
+            floor = max(1, _array_min_items(schema, arr_key))
+            cand[arr_key] = arr[:floor]
+    if isinstance(cand.get("version_graph"), dict):
+        for k in ("version_diffs", "edges", "duplicate_groups"):
+            if isinstance(cand["version_graph"].get(k), list) and cand["version_graph"][k]:
+                cand["version_graph"][k] = cand["version_graph"][k][:1]
+        for k in ("metadata_records", "statuses", "lineages", "canonical_ref"):
+            if isinstance(cand["version_graph"].get(k), dict) and len(cand["version_graph"][k]) > 1:
+                first_k = next(iter(cand["version_graph"][k]))
+                cand["version_graph"][k] = {first_k: cand["version_graph"][k][first_k]}
+        if isinstance(cand.get("metadata_records"), dict) and "metadata_records" in cand["version_graph"]:
+            cand["metadata_records"] = cand["version_graph"]["metadata_records"]
+    _attach_meta(cand, "L2_tiered_minimal", {"emergency_compact": True})
+    cand = prune_closed(cand, schema, schema)
+    return cand, full_copy

@@ -1,6 +1,8 @@
 """Read-only inventory. Explicit stack with followlinks=False semantics."""
 
 from common import *
+from harness_core.bootstrap_skeleton import bootstrap_outputs
+from harness_core.skill_runner import StateManager
 
 
 def scan(root, exclude):
@@ -114,10 +116,13 @@ def questions(case):
 
 
 def role(name):
-    if name.lower().endswith(".bib"):
+    low = name.lower()
+    if low.endswith((".bib", ".ris")):
         return "bibliography"
-    if name.lower().endswith((".zip", ".tar", ".tgz", ".tar.gz")):
+    if low.endswith((".zip", ".tar", ".tgz", ".tar.gz")):
         return "archive_container"
+    if low.endswith((".jsonl", ".ndjson")):
+        return "research_data"
     return next(
         (k for k, r in RULES["roles"].items() if re.search(r, name, re.I)),
         "document_manuscript",
@@ -127,6 +132,7 @@ def role(name):
 def main():
     ap = parser("input", "case", "output", "task")
     ap.add_argument("--exclude", nargs="*")
+    ap.add_argument("--bootstrap", action="store_true")
     args = ap.parse_args()
     root, w, o = args.input, args.work, args.output
     separate(root, w, o)
@@ -135,9 +141,20 @@ def main():
     task = args.task or root / "task.md"
     case = load(casefile)
     cid = case.get("case_id")
-    write(
-        o / "result.json",
-        dict(case_id=cid, status="partial", uncertainty=["inventory pending"]),
+    schema, _ = contract(case)
+    mgr = StateManager(w)
+    mgr.init_or_load(skill_dir=ROOT, input_dir=root, output_dir=o, case_id=cid)
+    plan_cmd = f'python3 -B "{ROOT / "scripts/skill_runner.py"}" plan --work "$W" --emit-skeleton'
+    bootstrap_outputs(
+        w,
+        o,
+        dict(case_id=cid, assets=[], tables=[]),
+        schema,
+        current_step="bootstrap",
+        next_cmd=plan_cmd,
+    )
+    mgr.record_step_ok(
+        "bootstrap", artifacts={"result": "result.json"}, next_cmd=plan_cmd, case_id=cid
     )
     exclude = [
         str(p.relative_to(root)) for p in (casefile, task) if p.is_relative_to(root)
@@ -190,10 +207,14 @@ def main():
                         if child["role"] != "archive_container":
                             try:
                                 chunks += read_asset(dst / n, child, args.stdlib_only)
+                            except PermissionError:
+                                child["issues"].append("file_unreadable")
                             except Exception:
                                 child["issues"].append("parse_error")
             else:
                 chunks += read_asset(p, a, args.stdlib_only)
+        except PermissionError:
+            a["issues"].append("file_unreadable")
         except Exception as e:
             a["issues"].append(
                 str(e)
@@ -209,7 +230,7 @@ def main():
             a["issues"].append("basename_disambiguated")
         for code in a["issues"]:
             issues.append(dict(asset_id=a["asset_id"], relpath=a["relpath"], code=code))
-    write_lines(w / "chunks.jsonl", chunks)
+    write_lines(w / "chunks.json", chunks)
     evidence_ids = {
         a["asset_id"]
         for a in assets
@@ -232,7 +253,7 @@ def main():
         task_sha256=sha(task) if task.exists() else None,
         exclude=exclude,
         snapshot_sha256=digest(snap),
-        chunks_sha256=sha(w / "chunks.jsonl"),
+        chunks_sha256=sha(w / "chunks.json"),
         assets=assets,
         exceptions=issues,
         empty_dirs_detected=snap["empty_dirs_detected"],
@@ -259,15 +280,23 @@ def main():
         x["anchor"] + " " + x["text"][:120] for x in chunks if x["asset_id"] in clues
     ][:6]
     write(w / "archive_digest.md", "\n".join(brief)[:1150])
-    write(
-        o / "result.json",
-        dict(
-            case_id=cid,
-            status="partial",
-            sources=assets,
-            exceptions=issues,
-            uncertainty=["awaiting reconciliation"],
-        ),
+    brief_path = o / "final_reply_brief.md"
+    if brief_path.exists():
+        brief_path.unlink()
+    bootstrap_outputs(
+        w,
+        o,
+        dict(case_id=cid, assets=assets, tables=[]),
+        schema,
+        errors=[x["code"] + " " + x["relpath"] for x in issues][:20],
+        current_step="inventory",
+        next_cmd=plan_cmd,
+    )
+    mgr.record_step_ok(
+        "inventory",
+        artifacts={"inventory": "archive_inventory.json"},
+        next_cmd=plan_cmd,
+        case_id=cid,
     )
     trace(w, "archive_inventory", inv["snapshot_sha256"], digest(inv))
     print("inventory", len(assets), "issues", len(issues))

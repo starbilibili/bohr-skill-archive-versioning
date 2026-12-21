@@ -1,1 +1,88 @@
-{"type":"object","required":["case_id","status","manifest","sources","conservation","uncertainty","change_records"],"properties":{"status":{"enum":["complete","partial"]},"sources":{"type":"array"},"uncertainty":{"type":"array","minItems":1},"conservation":{"type":"object"},"change_records":{"type":"array"}}}
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "S11 result fallback safety net",
+  "description": "Used only when the case provides no usable output_contract. Every required field is fully defined with item-level constraints; additionalProperties is intentionally true as a deliberate safety net so a downgrade preserves extra domain evidence fields and never discards verified work.",
+  "type": "object",
+  "required": ["case_id", "status", "manifest", "sources", "conservation", "uncertainty", "change_records"],
+  "additionalProperties": true,
+  "properties": {
+    "case_id": {"type": ["string", "null"]},
+    "status": {"enum": ["complete", "partial"]},
+    "manifest": {"type": "array", "items": {"$ref": "#/$defs/manifest_row"}},
+    "sources": {"type": "array", "items": {"$ref": "#/$defs/source_ref"}},
+    "conservation": {
+      "type": "object",
+      "required": [
+        "total_discovered_non_control_files",
+        "retained_primary_count",
+        "deduplicated_ref_count",
+        "conflict_quarantined_count",
+        "unreadable_or_exception_skipped_count",
+        "staged_actual_file_count",
+        "hash_match_rate"
+      ],
+      "additionalProperties": true,
+      "properties": {
+        "total_discovered_non_control_files": {"type": "integer", "minimum": 0},
+        "retained_primary_count": {"type": "integer", "minimum": 0},
+        "deduplicated_ref_count": {"type": "integer", "minimum": 0},
+        "conflict_quarantined_count": {"type": "integer", "minimum": 0},
+        "unreadable_or_exception_skipped_count": {"type": "integer", "minimum": 0},
+        "extracted_members_total": {"type": "integer", "minimum": 0},
+        "member_retained": {"type": "integer", "minimum": 0},
+        "member_dedup": {"type": "integer", "minimum": 0},
+        "member_quarantined": {"type": "integer", "minimum": 0},
+        "member_skipped": {"type": "integer", "minimum": 0},
+        "archive_containers_total": {"type": "integer", "minimum": 0},
+        "staged_actual_file_count": {"type": "integer", "minimum": 0},
+        "extracted_retained_count": {"type": "integer", "minimum": 0},
+        "hash_match_rate": {"type": "number", "minimum": 0, "maximum": 1}
+      }
+    },
+    "uncertainty": {"type": "array", "minItems": 1, "items": {"type": "string"}},
+    "change_records": {"type": "array", "items": {"$ref": "#/$defs/manifest_row"}}
+  },
+  "$defs": {
+    "manifest_row": {
+      "type": "object",
+      "required": ["asset_id", "action", "source_relpath"],
+      "additionalProperties": true,
+      "properties": {
+        "asset_id": {"type": "string"},
+        "action": {
+          "enum": [
+            "RETAIN_PRIMARY",
+            "EXTRACT_ARCHIVE_SAFE",
+            "DEDUP_REF_RECORD",
+            "QUARANTINE_CONFLICT",
+            "SKIP_EXCEPTION",
+            "CLEAN_EMPTY_DIR"
+          ]
+        },
+        "source_relpath": {"type": "string"},
+        "source_sha256": {"type": ["string", "null"]},
+        "target_relpath": {"type": ["string", "null"]},
+        "target_sha256": {"type": ["string", "null"]},
+        "canonical_ref": {"type": ["string", "null"]},
+        "parent_archive_id": {"type": ["string", "null"]},
+        "version_status": {"type": "string"},
+        "role": {"type": "string"},
+        "issues": {"type": "array", "items": {"type": "string"}},
+        "conflict_reason": {"type": "string"},
+        "retention_period": {"type": "string"},
+        "access_scope": {"type": "string"},
+        "provenance_receipt": {"type": "string"}
+      }
+    },
+    "source_ref": {
+      "type": "object",
+      "required": ["asset_id", "path", "sha256"],
+      "additionalProperties": true,
+      "properties": {
+        "asset_id": {"type": "string"},
+        "path": {"type": "string"},
+        "sha256": {"type": ["string", "null"]}
+      }
+    }
+  }
+}

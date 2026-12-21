@@ -1,5 +1,7 @@
 """Recompute both populations from disk and validate handoff assertions."""
 
+from decimal import Decimal, InvalidOperation, localcontext
+
 from reorg_planner_and_executor import *
 from version_and_metadata_auditor import bodies, verify_quote, resolve
 
@@ -11,6 +13,27 @@ DIMENSIONS = [
     "conservation_and_handoff",
     "rollback_verification",
 ]
+
+
+def exact_number(value):
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, Decimal):
+        return value if value.is_finite() else None
+    if isinstance(value, int):
+        return Decimal(value)
+    if isinstance(value, float):
+        return Decimal(str(value)) if math.isfinite(value) else None
+    if isinstance(value, str):
+        raw_s = value.strip()
+        if re.fullmatch(r"[-+]?\d{1,3}(?:,\d{3})+(?:\.\d+)?(?:e[+-]?\d+)?", raw_s, re.I):
+            raw_s = raw_s.replace(",", "")
+        try:
+            parsed = Decimal(raw_s)
+        except InvalidOperation:
+            return None
+        return parsed if parsed.is_finite() else None
+    return None
 
 
 def conserve(inv, g, log, folder):
@@ -107,44 +130,61 @@ def conserve(inv, g, log, folder):
     return counts, missing
 
 
-def audit_numbers(v, counts):
-    names = {
-        "total_discovered_non_control_files": (
-            "total",
-            "total_files",
-            "total_discovered",
-            "原件总数",
-            "总发现数",
-            "发现原件总数",
-            "文件总数",
-            "总文件数",
-            "共发现",
-            "总计发现",
-        ),
-        "retained_primary_count": (
-            "retained",
-            "retained_count",
-            "归档保留数",
-            "归档保留总数",
-            "保留主本数",
-        ),
-        "deduplicated_ref_count": ("dedup", "dedup_count", "去重数", "去重归并总数"),
-        "conflict_quarantined_count": (
-            "conflicts",
-            "conflict_count",
-            "冲突数",
-            "隔离冲突总数",
-        ),
-        "unreadable_or_exception_skipped_count": (
-            "skipped",
-            "skipped_count",
-            "跳过数",
-            "异常跳过总数",
-        ),
-        "hash_match_rate": ("rate", "哈希匹配率"),
+COUNT_ALIASES = {
+    "total_discovered_non_control_files": (
+        "total",
+        "total_files",
+        "total_discovered",
+        "原件总数",
+        "总发现数",
+        "发现原件总数",
+        "文件总数",
+        "总文件数",
+        "共发现",
+        "总计发现",
+    ),
+    "retained_primary_count": (
+        "retained",
+        "retained_count",
+        "归档保留数",
+        "归档保留总数",
+        "保留主本数",
+    ),
+    "deduplicated_ref_count": ("dedup", "dedup_count", "去重数", "去重归并总数"),
+    "conflict_quarantined_count": (
+        "conflicts",
+        "conflict_count",
+        "冲突数",
+        "隔离冲突总数",
+    ),
+    "unreadable_or_exception_skipped_count": (
+        "skipped",
+        "skipped_count",
+        "跳过数",
+        "异常跳过总数",
+    ),
+    "hash_match_rate": ("rate", "哈希匹配率"),
+}
+
+
+def number_scan_scope(payload):
+    scope = {k: v for k, v in as_dict(payload).items() if k != "contract_values"}
+    allowed = set(COUNT_ALIASES)
+    for aliases in COUNT_ALIASES.values():
+        allowed.update(aliases)
+    kept = {
+        k: v
+        for k, v in as_dict(payload.get("contract_values")).items()
+        if k in allowed
     }
+    if kept:
+        scope["contract_values"] = kept
+    return scope
+
+
+def audit_numbers(v, counts):
     mapping = dict(counts)
-    for metric, aliases in names.items():
+    for metric, aliases in COUNT_ALIASES.items():
         for alias in aliases:
             mapping[alias] = counts[metric]
 
@@ -161,7 +201,7 @@ def audit_numbers(v, counts):
             key
             + r"""["']?"""
             + sep
-            + r"""\s*["']?([-+]?\d+(?:\.\d+)?(?:e[+-]?\d+)?)\s*(%?)""",
+            + r"""\s*["']?([-+]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?(?:e[+-]?\d+)?)\s*(%?)""",
             re.I,
         )
         patterns.append((label, pattern, expected))
@@ -169,14 +209,31 @@ def audit_numbers(v, counts):
         r"年|月|日|天|小时|版|处异常|个坏压缩包|组(?:同名)?冲突|个越界"
     )
 
+    acc = ErrorAccumulator("audit_numbers")
+
     def visit(x):
         for k, y in as_dict(x).items():
             if k in mapping and not isinstance(y, (dict, list)):
-                require(float(y) == mapping[k], "count mismatch " + k)
+                got, want = exact_number(y), exact_number(mapping[k])
+                acc.check(
+                    got is not None and want is not None and got == want,
+                    "COUNT_MISMATCH",
+                    "count mismatch " + k,
+                    path="$." + k,
+                    fix_hint="Use the recomputed conservation counts verbatim; never estimate.",
+                )
             if k not in ("quote", "quotes", "anchor", "anchors"):
                 visit(y)
         if isinstance(x, dict) and x.get("metric") in mapping:
-            require(x.get("value") == mapping[x["metric"]], "false metric")
+            got = exact_number(x.get("value"))
+            want = exact_number(mapping[x["metric"]])
+            acc.check(
+                got is not None and want is not None and got == want,
+                "FALSE_METRIC",
+                "false metric",
+                path="$.metric:" + str(x.get("metric")),
+                fix_hint="Metric values must equal the recomputed counts exactly.",
+            )
         for y in as_list(x):
             visit(y)
         if isinstance(x, str):
@@ -186,12 +243,24 @@ def audit_numbers(v, counts):
                     if not label.isascii() and qualifier.match(x, match.end()):
                         continue
                     number, percent = match.groups()
-                    require(
-                        float(number) / (100 if percent else 1) == expected,
+                    got, want = exact_number(number), exact_number(expected)
+                    if got is not None and percent:
+                        with localcontext() as ctx_dec:
+                            ctx_dec.prec = 64
+                            got = got.scaleb(-2)
+                    acc.check(
+                        got is not None and want is not None and got == want,
+                        "FALSE_SUMMARY",
                         "false summary " + label,
+                        path="$.text:" + label,
+                        fix_hint="Correct the stated number to the recomputed value.",
                     )
 
     visit(v)
+    if acc.has_errors:
+        exc = ValueError("; ".join(acc.blocking_issues())[:1800])
+        exc.accumulator = acc
+        raise exc
 
 
 def line(c):
@@ -223,9 +292,9 @@ def claims_for(w, inv, g, payload, counts, proof_data):
     ]
     questions = {q["id"]: q for q in inv["questions"]}
     answered = set()
-    for j, c in enumerate(
-        as_list(payload.get("claims")) + as_list(payload.get("answers")), 7
-    ):
+    acc = ErrorAccumulator("claims")
+
+    def verify_claim(j, c):
         qid = str(c.get("question_id") or c.get("qid") or "")
         if qid:
             require(
@@ -235,10 +304,11 @@ def claims_for(w, inv, g, payload, counts, proof_data):
         text = as_str(c.get("text") or c.get("answer")).strip()
         require(text and "\n" not in text, "claim text")
         refs = as_list(c.get("anchors")) or [c.get("anchor")]
-        if text.lower() == "unknown" or c.get("status") == "unknown":
+        is_unknown_text = bool(re.fullmatch(r"unknown(?:\s*[（(][^()\n]+[)）])?", text, re.I))
+        if is_unknown_text or c.get("status") == "unknown":
             require(
                 (c.get("level") or c.get("uncertainty_level")) in ("L2", "L3")
-                and text.lower() == "unknown",
+                and is_unknown_text,
                 "unknown needs L2/L3",
             )
             refs = ["unknown"]
@@ -280,13 +350,45 @@ def claims_for(w, inv, g, payload, counts, proof_data):
             stripped_ids = re.sub(
                 r"(?<![\d.])(?:[A-Za-z][A-Za-z0-9_.-]*\d[A-Za-z0-9_.-]*)", " ", text
             )
+            def _quote_has_number(num_str, q_str):
+                if re.search(r"(?<![\d.])" + re.escape(num_str) + r"(?![\d.])", q_str):
+                    return True
+                target_dec = exact_number(num_str)
+                if target_dec is None:
+                    return False
+                for tok in re.findall(r"[-+]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?(?:e[+-]?\d+)?", q_str, re.I):
+                    cand_dec = exact_number(tok)
+                    if cand_dec is not None and cand_dec == target_dec:
+                        return True
+                return False
+
             for number in re.findall(r"\d+(?:\.\d+)?", stripped_ids):
-                require(any(number in q for q in quotes), "unsupported numeric claim")
-        verified.append(dict(c, id=f"C{j:02}", text=text, anchors=refs))
-    require(
+                require(any(_quote_has_number(number, q) for q in quotes), "unsupported numeric claim")
+        return dict(c, id=f"C{j:02}", text=text, anchors=refs)
+
+    for j, c in enumerate(
+        as_list(payload.get("claims")) + as_list(payload.get("answers")), 7
+    ):
+        try:
+            verified.append(verify_claim(j, c))
+        except (ValueError, KeyError, TypeError, AttributeError) as exc:
+            acc.add(
+                "CLAIM_INVALID",
+                str(exc)[:300],
+                path=f"$.claims[{j - 7}]",
+                fix_hint="Fix the claim quote/anchor/version status; unknown answers need level L2/L3.",
+            )
+    acc.check(
         answered == set(questions),
+        "MISSING_QUESTIONS",
         "missing questions " + str(set(questions) - answered),
+        path="$.claims",
+        fix_hint="Answer every extracted question exactly once.",
     )
+    if acc.has_errors:
+        exc = ValueError("; ".join(acc.blocking_issues())[:1800])
+        exc.accumulator = acc
+        raise exc
     return verified
 
 
@@ -315,12 +417,17 @@ def snippet(result, g):
                 ]
             ),
             "### 元数据出处",
+            "逐字段值、出处、坐标与引句的完整表见 archive_manifest.csv，此处仅汇总。",
             table(
-                [["编号", "字段", "值", "出处", "坐标", "置信度"], ["---"] * 6]
+                [["编号", "已核实字段", "未知字段", "高置信字段"], ["---"] * 4]
                 + [
-                    [i, k, v["value"], v["source_type"], v["anchor"], v["confidence"]]
+                    [
+                        i,
+                        sum(v["value"] is not None for v in rec.values()),
+                        sum(v["value"] is None for v in rec.values()),
+                        sum(v["confidence"] == "high" for v in rec.values()),
+                    ]
                     for i, rec in g["metadata_records"].items()
-                    for k, v in rec.items()
                 ]
             ),
             "### 核验句链",
@@ -331,19 +438,46 @@ def snippet(result, g):
 
 def reconcile(w, inv, g, policy, payload):
     require(isinstance(payload, dict), "payload object")
+    acc = ErrorAccumulator("handoff_reconcile")
+    acc.extend_from_schema_errors(
+        validate_against_contract(
+            payload,
+            load(ROOT / "schemas/handoff_payload.schema.json"),
+            return_details=True,
+        ),
+        prefix_code="PAYLOAD_SCHEMA_INVALID",
+    )
+    acc.raise_if_errors()
     plan = paths(inv, g, policy)
     log = check(w, inv, g, plan)
     rb = proof(w, inv)
     require(load(w / "rollback_verification.json") == rb, "rollback proof missing")
     counts, missing = conserve(inv, g, log, w / "staged_archive")
-    audit_numbers(payload, counts)
+    audit_numbers(number_scan_scope(payload), counts)
     claims = claims_for(w, inv, g, payload, counts, rb)
     rows = [r for r in log if r["asset_id"]]
     byid = {r["asset_id"]: r for r in rows}
-    for c in as_list(payload.get("retention_access_confirmations")):
+    for idx, c in enumerate(as_list(payload.get("retention_access_confirmations"))):
+        path = f"$.retention_access_confirmations[{idx}]"
+        aid = c.get("asset_id")
+        if not acc.check(
+            isinstance(aid, str) and aid in byid,
+            "UNKNOWN_CONFIRMATION_ASSET",
+            "confirmation asset_id missing or unknown: " + str(aid),
+            path=path,
+            fix_hint="Reference a known manifest asset_id in retention_access_confirmations.",
+        ):
+            continue
         for f in LONG:
             if c.get(f):
-                require(c[f] == byid[c["asset_id"]][f], "unsupported confirmation")
+                acc.check(
+                    c[f] == byid[aid][f],
+                    "UNSUPPORTED_CONFIRMATION",
+                    "unsupported confirmation " + f,
+                    path=path + "." + f,
+                    fix_hint="Confirm only values already recorded in the manifest evidence.",
+                )
+    acc.raise_if_errors()
     warnings = g["advisory_issues"] + [
         x["code"] + " " + x["relpath"] for x in inv["exceptions"]
     ]
@@ -388,15 +522,47 @@ def main():
         require(sha(a.case) == inv["case_sha256"], "case drift")
     g, p = locked(w, inv)
     f = a.payload or w / "handoff_payload.json"
+    acc = ErrorAccumulator("handoff_reconcile")
     try:
         r = reconcile(w, inv, g, p, load(f))
-    except Exception as e:
-        write(w / "reconciled_handoff.json", dict(blocking_issues=[str(e)]))
-        raise
+    except AccumulatedValidationError as exc:
+        acc.merge(exc.accumulator)
+        r = None
+    except Exception as exc:
+        inner = getattr(exc, "accumulator", None)
+        if inner is not None:
+            acc.merge(inner)
+        else:
+            acc.add(
+                "RECONCILE_BLOCKED",
+                str(exc)[:300],
+                path="$.handoff_payload",
+                fix_hint="Fix the payload or workspace drift reported in the message, then re-run.",
+            )
+        r = None
+    if acc.has_errors:
+        write(
+            w / "reconciled_handoff.json",
+            dict(
+                blocking_issues=acc.blocking_issues(),
+                error_details=acc.errors,
+                fix_hints=acc.fix_hints(),
+            ),
+        )
+        print("BLOCKED", acc.to_bounded_text(1800), file=sys.stderr)
+        sys.exit(2)
     r["payload_path"] = str(f)
     write(w / "reconciled_handoff.json", r)
     write(w / "verified_handoff_snippet.md", snippet(r, g))
     trace(w, "handoff_reconcile", digest(g), digest(r))
+    if (w / "state.json").exists():
+        from harness_core.skill_runner import StateManager
+
+        StateManager(w).record_step_ok(
+            "reconcile",
+            artifacts={"reconciled_handoff": "reconciled_handoff.json"},
+            next_cmd=f'python3 -B "{ROOT / "scripts/skill_runner.py"}" compile --work "$W"',
+        )
     print("reconciled", len(r["manifest"]), "boundaries", len(r["blocking_issues"]))
 
 

@@ -18,25 +18,32 @@
 加 --keep 可保留临时工作区检查实际文件。
 加 --stdlib-only 可仅使用 Python 3.9+ 标准库。
 运行 python3 -B scripts/self_check.py 复核包结构、异常处理与双模式一致性。
+七章交接报告与核验句链的样式见 examples/sample_outputs/expected_report_excerpt.md（合成示例）。
 
-真实调用按 SKILL.md 的六步操作，预备只读输入、独立工作区与输出目录。
-先读 case.json 与 task.md，再对实际文件流式计算 SHA-256。
-模型负责阅读行政说明、选择命名规则、解释歧义并回答检索问题。
-脚本按字节判重，保留别名与主本引用，检查替代关系是否成环。
-同名异质稿隔离存放，行政声明与逐段差异可供复核。
-元数据逐字段记录来源、坐标、引句和置信度。
-手工更正要有依据，仅文件名提示不能充作正文证据。
+真实调用由单入口 scripts/skill_runner.py 驱动：bootstrap 立即落盘合法 partial 结果，
+inventory 只读盘点并流式计算 SHA-256，plan --emit-skeleton 预填真实资产与问题锚点。
+模型只补证据字段：行政说明别名、命名规则、引句更正与检索答案。
+校验一次聚合全部错误并给出 fix_hint；execute 支持 --resume-from 断点续跑。
+脚本按字节判重，保留别名与主本引用，Kahn 检查替代关系是否成环。
+同名异质稿隔离存放，元数据逐字段记录来源、坐标、引句和置信度。
+数值声明按 28 位 Decimal 精确比对，杜绝浮点折叠。
 
 先干跑再复制，在独立沙箱恢复可读原件与空目录。
 展开成员与原始容器分账，不让解压后的数量掩盖漏件。
-输出包括真实归档树、结构化结果、两份 CSV、交接报告、工具轨迹和摘要。
+输出包括真实归档树、结构化结果、两份 CSV、交接报告、工具轨迹、门禁报告与摘要。
 遇到权限不足或坏包时保留可交付部分，报告未决事项。
 工具不更改源权限，不提供 OCR 或在线同步，权限标签由接收方落实。
+
+3 步快速迁移到自己数据：
+1. 备妥只读输入目录（case.json + task.md + 资料）与独立空工作区、输出目录，跑 bootstrap 与 inventory。
+2. 按 skeleton_hints.json 填充 plan_skeleton.json 与 payload_skeleton.json，跑 plan 与 execute。
+3. 跑 reconcile、compile、audit；8 门禁全过即 complete，受阻则按 gate_report.json 修复续跑。
 
 ## 好效果
 
 本地合成验证，不代表官方测试集得分。
-对照来自开发侧 local_tests/eval_comparison.py，使用同一份临时快照和相同权限。
+对照来自开发侧本地成对实验（不随包分发），使用同一份临时快照和相同权限。
+包内 examples/run_minimal_demo.py 提供自包含合成演练与双模式指纹比对。
 基线按文件名猜测年份与版本，按路径深度和字典序平铺，重名由后件覆盖。
 基线只保留平铺结果，未另建出处表、异常账本或恢复映射。
 表中每格为通过数与检查总数，未使用平台白板或基础 Agent 运行结果。

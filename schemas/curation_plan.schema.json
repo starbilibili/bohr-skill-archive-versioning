@@ -1,1 +1,61 @@
-{"type":"object","properties":{"target_tree_template":{"type":"string"},"naming_rules":{"type":"object","properties":{"template":{"type":"string"}}},"dedup_policy":{"enum":["canonical_ref"]},"overwrite_on_collision":{"const":false},"version_overrides":{"type":["array","null"],"items":{"type":"object","required":["from","to","relation","anchor","quote"]}},"metadata_overrides":{"type":["array","null"],"items":{"type":"object","required":["asset_id","field","value","source_type","anchor","quote"]}},"retention_access_defaults":{"type":["object","null"]}}}
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "S11 curation plan (closed)",
+  "type": "object",
+  "required": ["dedup_policy", "overwrite_on_collision"],
+  "additionalProperties": false,
+  "properties": {
+    "target_tree_template": {"type": "string"},
+    "naming_rules": {
+      "type": ["object", "string", "null"],
+      "properties": {"template": {"type": "string"}},
+      "additionalProperties": false
+    },
+    "dedup_policy": {"enum": ["canonical_ref"]},
+    "overwrite_on_collision": {"const": false},
+    "version_overrides": {
+      "type": ["array", "null"],
+      "items": {"$ref": "#/$defs/version_override"}
+    },
+    "metadata_overrides": {
+      "type": ["array", "null"],
+      "items": {"$ref": "#/$defs/metadata_override"}
+    },
+    "retention_access_defaults": {"type": ["object", "array", "null"]}
+  },
+  "$defs": {
+    "version_override": {
+      "type": "object",
+      "required": ["from", "to", "relation", "anchor", "quote"],
+      "additionalProperties": false,
+      "properties": {
+        "from": {"type": "string"},
+        "to": {"type": "string"},
+        "relation": {
+          "enum": ["supersedes", "derived_revision", "companion_supplement", "ambiguous_version"]
+        },
+        "type": {
+          "enum": ["supersedes", "derived_revision", "companion_supplement", "ambiguous_version"]
+        },
+        "anchor": {"type": "string"},
+        "quote": {"type": "string"}
+      }
+    },
+    "metadata_override": {
+      "type": "object",
+      "required": ["asset_id", "field", "value", "source_type", "anchor", "quote"],
+      "additionalProperties": false,
+      "properties": {
+        "asset_id": {"type": "string"},
+        "field": {"type": "string"},
+        "value": {"type": ["string", "number", "integer", "boolean", "null"]},
+        "source_type": {
+          "enum": ["file_content", "admin_note", "manual_overlay", "accompanying_table", "pdf_metadata", "filename_hint_unverified"]
+        },
+        "anchor": {"type": "string"},
+        "quote": {"type": "string"},
+        "reason": {"type": "string"}
+      }
+    }
+  }
+}

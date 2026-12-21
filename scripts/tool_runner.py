@@ -1,6 +1,7 @@
 """Bounded read-only file tools without a shell."""
 
 from common import *
+from harness_core.bounded_io import truncate_text_bounded
 
 
 def main():
@@ -14,7 +15,7 @@ def main():
         cmd = cmd[1:]
     require(
         cmd
-        and cmd[0] in ("wc", "head", "tail", "cat", "sha256sum", "file")
+        and cmd[0] in ("wc", "head", "tail", "sha256sum", "file")
         and len(cmd) >= 2,
         "choose a read-only tool and files",
     )
@@ -45,8 +46,8 @@ def main():
         except subprocess.TimeoutExpired:
             code, out, err = 124, b"", b"timeout"
     d = a.work / "_audit" / digest([cmd, now()])[:16]
-    write(d / "stdout", out)
-    write(d / "stderr", err)
+    write(d / "stdout.txt", out[:200000])
+    write(d / "stderr.txt", err[:200000])
     trace(
         a.work,
         "tool_runner",
@@ -56,7 +57,9 @@ def main():
         exit_code=code,
         attempts=attempt + 1,
     )
+    preview = out[:400].decode("utf8", "replace")
     print("exit", code, "logs", str(d)[:300])
+    print(truncate_text_bounded(preview, 600) if preview else "(no stdout)")
     sys.exit(code)
 
 

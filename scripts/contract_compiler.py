@@ -1,6 +1,8 @@
 """Contract-first projection and deterministic renderers."""
 
 from handoff_reconciler import *
+from harness_core.bootstrap_skeleton import has_placeholder_guard
+from harness_core.skill_runner import StateManager
 
 OUT = [
     "result.json",
@@ -9,6 +11,7 @@ OUT = [
     "archive_handoff_report.md",
     "tool_trace.json",
     "final_reply_brief.md",
+    "gate_report.json",
 ]
 
 
@@ -66,10 +69,21 @@ def csvs(r, g, log):
 
 def brief(r, status):
     c = r["conservation"]
-    return (
-        f"交接状态 {str(status)[:40]}。发现 {c['total_discovered_non_control_files']} 份原件，保留 {c['retained_primary_count']}，去重引用 {c['deduplicated_ref_count']}，隔离 {c['conflict_quarantined_count']}，跳过 {c['unreadable_or_exception_skipped_count']}。展开成员另计 {c['extracted_members_total']}。请核对报告第六章及权限范围。\n"
-        + "\n".join("/app/output/" + n for n in OUT + ["archive_tree/"])
-        + "\n"
+    rb = r["rollback_verification"]
+    findings = [
+        f"原件 {c['total_discovered_non_control_files']} 份：保留 {c['retained_primary_count']}，"
+        f"去重引用 {c['deduplicated_ref_count']}，隔离 {c['conflict_quarantined_count']}，"
+        f"跳过 {c['unreadable_or_exception_skipped_count']}；展开成员另计 {c['extracted_members_total']}。",
+        f"落盘实体 {c['staged_actual_file_count']} 份，沙箱还原 {rb['restored_files_count']} 份，"
+        f"哈希匹配率 {rb['hash_match_rate']}，核验句链 {len(r['claims'])} 条。",
+        "版本裁决、冲突处置与异常边界见报告第三至六章。",
+    ]
+    gaps = [str(x) for x in (r["blocking_issues"] or r["uncertainty"])[:3]]
+    return compile_final_reply_brief(
+        status=status,
+        deliverables=["$O/" + n for n in OUT] + ["$O/archive_tree/"],
+        findings=findings,
+        warnings_or_gaps=gaps,
     )
 
 
@@ -104,10 +118,16 @@ def report(inv, r, g, draft, append):
         "## 四、守恒与冲突",
     ]
     body, chain = snippet(r, g).split("### 核验句链\n", 1)
+    dispositions = r["conflict_dispositions"]
+    if dispositions and all(isinstance(x, dict) for x in dispositions):
+        headers = list(dict.fromkeys(k for x in dispositions for k in x))
+        rendered = md_table(headers, [[x.get(k) for k in headers] for x in dispositions])
+    else:
+        rendered = md_bullets(str(x) for x in dispositions)
     result.extend(
         [
             body.replace("### 元数据出处", "## 五、元数据与长期交接"),
-            dump(r["conflict_dispositions"]),
+            rendered,
             "## 六、异常、权限与恢复",
             "\n".join("- " + str(x) for x in r["uncertainty"] + r["blocking_issues"]),
             f"已还原 {r['rollback_verification']['restored_files_count']} 份可读原件。跳过项若有哈希，恢复依赖原始库。未授权或损坏项请重新交付。",
@@ -165,23 +185,61 @@ def project(inv, r, g, schema, notes, projection):
         for token in path.removeprefix("$.").split("."):
             v = v[token] if isinstance(v, dict) else v[int(token)]
         data[k] = v
-    root = deref(schema, schema)
-    props = as_dict(root.get("properties"))
-    sub = deref(as_dict(props.get("summary")), schema)
-    if sub.get("type") == "object":
-        d = {**counts, "text": data["summary"], "conservation": counts}
-        data["summary"] = {
-            k: v
-            for k, v in d.items()
-            if sub.get("additionalProperties") != False
-            or k in as_dict(sub.get("properties"))
-        }
-    if sub.get("type") == "array":
-        data["summary"] = [data["summary"]]
-    if root.get("additionalProperties") is False:
-        data = {k: v for k, v in data.items() if k in props or k == "case_id"}
-    obj = with_status(data, schema, True)
-    validate_against_contract(obj, schema, notes)
+    alias_sources = {
+        "total_files": counts.get("total_discovered_non_control_files"),
+        "file_count": counts.get("total_discovered_non_control_files"),
+        "retained_count": counts.get("retained_primary_count"),
+        "dedup_count": counts.get("deduplicated_ref_count"),
+        "conflict_count": counts.get("conflict_quarantined_count"),
+        "skipped_count": counts.get("unreadable_or_exception_skipped_count"),
+        "version_edges": g.get("edges"),
+        "edges": g.get("edges"),
+        "statuses": g.get("statuses"),
+        "rollback": r.get("rollback_verification"),
+        "deliverables": ["$O/" + n for n in OUT] + ["$O/archive_tree/"],
+    }
+    case_data = load(inv["case_path"]) if Path(inv["case_path"]).is_file() else {}
+    for req_k in as_list(schema.get("required")):
+        if req_k in data or req_k == "status":
+            continue
+        if req_k in case_data and req_k not in TAX["skip_keys"]:
+            data[req_k] = case_data[req_k]
+        elif req_k in alias_sources and alias_sources[req_k] is not None:
+            data[req_k] = alias_sources[req_k]
+
+    summary_text = data["summary"]
+    summary_obj = {**counts, "text": summary_text, "conservation": counts}
+    specs = list(property_specs(schema, "summary"))
+    sub = deref(specs[0], schema) if specs else {}
+    sub = sub if isinstance(sub, dict) else {}
+    summary_candidates = []
+    t_decl = sub.get("type")
+    if t_decl == "object" or (isinstance(t_decl, list) and "object" in t_decl):
+        summary_candidates = [summary_obj, summary_text]
+    elif t_decl == "array" or (isinstance(t_decl, list) and "array" in t_decl):
+        summary_candidates = [[summary_text], summary_text]
+    elif any(k in sub for k in ("anyOf", "oneOf", "allOf")):
+        summary_candidates = [summary_text, summary_obj, [summary_text]]
+    else:
+        summary_candidates = [summary_text]
+
+    obj = None
+    last_problems = None
+    for cand_summary in summary_candidates:
+        trial_data = dict(data, summary=cand_summary)
+        trial_obj = with_status(trial_data, schema, True)
+        trial_obj = prune_closed(trial_obj, schema, schema)
+        probs = validate_against_contract(trial_obj, schema, notes)
+        if not probs:
+            obj = trial_obj
+            break
+        last_problems = probs
+    if obj is None:
+        trial_data = dict(data, summary=summary_candidates[0])
+        obj = prune_closed(with_status(trial_data, schema, True), schema, schema)
+        problems = last_problems or validate_against_contract(obj, schema, notes)
+        require(not problems, "contract " + str(problems[:4]))
+
     if "uncertainty" in obj:
         obj["uncertainty"] = obj["uncertainty"] + notes
     return obj
@@ -189,11 +247,13 @@ def project(inv, r, g, schema, notes, projection):
 
 def candidate(w, inv, g, r, options):
     schema, notes = contract(load(inv["case_path"]))
-    obj = project(inv, r, g, schema, notes, options["projection"])
+    full_obj = project(inv, r, g, schema, notes, options["projection"])
+    bounded_obj, result_full = compress_result(full_obj, schema, notes)
     draft = readable(options["draft"]).read_text() if options["draft"] else ""
+    require("{{" not in draft and not has_placeholder_guard(draft), "PLACEHOLDER_IN_DRAFT")
     audit_numbers(draft, r["conservation"])
-    return dict(
-        result=obj,
+    res = dict(
+        result=bounded_obj,
         report=report(inv, r, g, draft, options["append"]),
         advisory_issues=notes,
         options=options,
@@ -202,6 +262,9 @@ def candidate(w, inv, g, r, options):
         rules_sha256=g["rules_sha256"],
         reorg_sha256=r["reorg_sha256"],
     )
+    if result_full is not None:
+        res["result_full"] = result_full
+    return res
 
 
 def main():
@@ -232,7 +295,6 @@ def main():
     c = candidate(w, inv, g, r, options)
     schema, _ = contract(load(inv["case_path"]))
     interim = with_status(c["result"], schema, False)
-    write(o / OUT[0], interim)
     dest = absolute(o / "archive_tree")
     targets = expected(plan, g)
     if dest.exists():
@@ -246,13 +308,22 @@ def main():
             require(tree(pending) == targets, "HASH_MISMATCH_ABORT")
             chmod(pending, 0o755)
             os.replace(pending, dest)
+    write(o / OUT[0], interim)
+    if c.get("result_full") is not None:
+        write(o / "_index/result_full.json", with_status(c["result_full"], schema, False))
     for file, b in zip(OUT[1:3], csvs(r, g, log)):
         write(o / file, b)
     write(o / OUT[3], c["report"])
     write(o / OUT[5], brief(r, interim.get("status") or "partial"))
     write(w / "candidate.json", c)
     trace(w, "contract_compile", digest(r), digest(c))
-    write(o / OUT[4], lines(w / "tool_trace.jsonl"))
+    write(o / OUT[4], lines(w / "tool_trace.json"))
+    if (w / "state.json").exists():
+        StateManager(w).record_step_ok(
+            "compile",
+            artifacts={"candidate": "candidate.json"},
+            next_cmd=f'python3 -B "{ROOT / "scripts/skill_runner.py"}" audit --work "$W"',
+        )
     print("candidate pending audit")
 
 
