@@ -250,13 +250,15 @@ def _merge_stage_errors(acc, path, code):
 
 
 def s11_inventory(ctx, acc):
-    _run_script(
-        ctx,
-        "archive_inventory",
-        ["--input", ctx.input_dir, "--work", ctx.work_dir, "--output", ctx.output_dir,
-         "--case", ctx.case_path],
-        acc,
-    )
+    inv_args = [
+        "--input", ctx.input_dir, "--work", ctx.work_dir, "--output", ctx.output_dir,
+        "--case", ctx.case_path,
+    ]
+    if getattr(ctx, "task_path", None):
+        inv_args += ["--task", ctx.task_path]
+    if os.environ.get("S11_STDLIB_ONLY") == "1":
+        inv_args.append("--stdlib-only")
+    _run_script(ctx, "archive_inventory", inv_args, acc)
     if acc.has_errors:
         return dict(case_id=None, assets=[], tables=[], faults=[])
     ainv = load(ctx.work_dir / "archive_inventory.json")
@@ -516,6 +518,18 @@ _BILINGUAL_SYNONYMS = {
     "项目": ["project", "program"],
     "规程": ["protocol", "procedure"],
     "温度上限": ["温度", "不得超过", "不超过", "上限", "temperature", "max", "limit"],
+    "仪器": ["instrument", "device", "equipment", "model"],
+    "型号": ["model", "type"],
+    "批次": ["batch", "lot", "sample_batch"],
+    "保存期限": ["retention", "retention_period"],
+    "权限": ["access", "access_scope", "permission"],
+    "交接": ["handoff", "provenance", "receipt"],
+    "来源": ["source", "provenance", "origin"],
+    "结论": ["conclusion", "result", "finding"],
+    "摘要": ["abstract", "summary"],
+    "浓度": ["concentration", "conc"],
+    "压力": ["pressure"],
+    "时间": ["time", "duration", "minutes", "hours"],
 }
 
 
@@ -556,14 +570,44 @@ def _auto_build_payload(work_dir):
     chunks = read_records(work_dir / "chunks.json")
     canonical = as_dict(g.get("canonical_ref"))
     statuses = as_dict(g.get("statuses"))
-    asset_roles = {a["asset_id"]: a.get("role", "") for a in ainv.get("assets", [])}
-    body_chunks = [
+    assets_by_id = {a["asset_id"]: a for a in ainv.get("assets", [])}
+    asset_roles = {aid: a.get("role", "") for aid, a in assets_by_id.items()}
+    asset_relpaths = {aid: as_str(a.get("relpath")).lower() for aid, a in assets_by_id.items()}
+    row_headers_by_asset = {}
+    row_col_values = {}
+    for aid, a in assets_by_id.items():
+        rows_list = as_list(a.get("rows"))
+        if not rows_list:
+            continue
+        hdr_keys = [str(k).lower() for k in rows_list[0].keys() if not str(k).startswith("_")]
+        row_headers_by_asset[aid] = hdr_keys
+        rlines = a.get("row_lines")
+        for ridx, rdict in enumerate(rows_list):
+            ln_no = rlines[ridx] if (rlines and ridx < len(rlines)) else (ridx + 2)
+            non_empty_cols = [str(k).lower() for k, v in rdict.items() if not str(k).startswith("_") and as_str(v).strip()]
+            row_col_values[(aid, ln_no)] = non_empty_cols
+
+    raw_body = [
         c for c in chunks
         if not c.get("in_references")
         and as_str(c.get("text")).strip()
         and not re.fullmatch(r"[\s|:-]+", as_str(c.get("text")).strip())
         and not as_str(c.get("text")).strip().startswith("#")
     ]
+    # Also synthesize adjacent-line pairs on same page/line block for hyphenated or 2-line answers
+    body_chunks = list(raw_body)
+    for idx_b in range(len(raw_body) - 1):
+        c1, c2 = raw_body[idx_b], raw_body[idx_b + 1]
+        if (
+            c1.get("asset_id") == c2.get("asset_id")
+            and c1.get("page") == c2.get("page")
+            and 1 <= (c2.get("line", 0) - c1.get("line", 0)) <= 2
+            and not assets_by_id.get(c1.get("asset_id"), {}).get("rows")
+        ):
+            t1, t2 = as_str(c1.get("text")).strip(), as_str(c2.get("text")).strip()
+            joined = (t1[:-1] + t2) if t1.endswith("-") else (t1 + " " + t2)
+            if len(joined) <= 320:
+                body_chunks.append({**c1, "text": joined, "_is_pair": True})
 
     def _chunk_status(c):
         aid = c.get("asset_id", "")
@@ -575,6 +619,12 @@ def _auto_build_payload(work_dir):
             return 0.0
         txt = as_str(c.get("text"))
         low = txt.lower()
+        aid = c.get("asset_id", "")
+        rel_low = asset_relpaths.get(aid, "")
+        rel_name = Path(rel_low).name if rel_low else ""
+        tbl_cols = row_col_values.get((aid, c.get("line")), [])
+        is_tbl_header = (aid in row_headers_by_asset) and (c.get("line") == 1) and not tbl_cols
+        ctx_extra = " ".join([rel_name, *tbl_cols]).lower()
         matched_groups = 0
         detail_score = 0.0
         for grp in groups:
@@ -582,6 +632,8 @@ def _auto_build_payload(work_dir):
             for t in grp:
                 if t in low:
                     best_g = max(best_g, 2.0 if len(t) >= 3 else 1.2)
+                elif ctx_extra and t in ctx_extra:
+                    best_g = max(best_g, 1.5 if len(t) >= 3 else 1.0)
             if best_g > 0:
                 matched_groups += 1
                 detail_score += best_g
@@ -596,9 +648,15 @@ def _auto_build_payload(work_dir):
         bonus = coverage * 2.0
         if re.search(r"[:=：]|\d", txt):
             bonus += 0.6
+        if tbl_cols:
+            bonus += 0.9
+        if is_tbl_header:
+            bonus -= 1.0
+        if c.get("_is_pair"):
+            bonus -= 0.15
         if re.match(r"^\s*(?:supersedes|derived_revision|companion_supplement)\s*:", low):
             bonus -= 1.5
-        if asset_roles.get(c.get("asset_id"), "") in ("protocol_or_note", "document_manuscript", "admin_version_note", "research_data"):
+        if asset_roles.get(aid, "") in ("protocol_or_note", "document_manuscript", "admin_version_note", "research_data"):
             bonus += 0.4
         if len(txt) < 6 or len(txt) > 360:
             bonus -= 0.3
@@ -694,20 +752,19 @@ def _auto_build_payload(work_dir):
 
 def _auto_build_draft(work_dir):
     r = load(work_dir / "reconciled_handoff.json")
+    g = load(work_dir / "version_graph.json")
     c = r["conservation"]
+    rb = r["rollback_verification"]
     lines_out = [
-        "# 交接报告引言",
+        "### 依据与范围",
+        f"- 静态盘点发现原件 {c['total_discovered_non_control_files']} 份（展开成员另计 {c['extracted_members_total']} 份），落盘实体 {c['staged_actual_file_count']} 份，沙箱还原 {rb['restored_files_count']} 份（哈希匹配率 {c['hash_match_rate']}）。",
         "",
-        "## 依据与范围",
-        f"- 静态盘点发现原件 {c['total_discovered_non_control_files']} 份，落盘实体 {c['staged_actual_file_count']} 份，哈希匹配率 {c['hash_match_rate']}。",
-        "",
-        "## 处置与边界",
+        "### 处置与边界",
         f"- 归档保留 {c['retained_primary_count']} 份，去重引用 {c['deduplicated_ref_count']} 份，冲突隔离 {c['conflict_quarantined_count']} 份，异常跳过 {c['unreadable_or_exception_skipped_count']} 份。",
-        "- 具体版本链、出处等级与核验句链见下文各章。",
+        f"- 版本谱系 {len(as_list(g.get('lineages')))} 条，版本及伴随边 {len(as_list(g.get('edges')))} 条，核验句链 {len(as_list(r.get('claims')))} 条；详表见 `archive_manifest.csv` 与 `version_and_tx_log.csv`。",
         "",
     ]
     return "\n".join(lines_out)
-
 
 def _archive_downstream_on_rollback(work_dir, target_step):
     step_order = ["bootstrap", "inventory", "plan", "execute", "reconcile", "compile", "audit"]
@@ -759,8 +816,9 @@ def _run_auto_v3(adapter, argv):
     w = Path(known.work)
     mgr = hs.StateManager(w)
     st = mgr.load() if mgr.exists() else {}
-    inp = known.input or st.get("input_dir")
-    out = known.output or st.get("output_dir")
+    st_paths = as_dict(st.get("paths"))
+    inp = known.input or st.get("input_dir") or st_paths.get("input")
+    out = known.output or st.get("output_dir") or st_paths.get("output")
     extra_io = []
     if inp:
         extra_io += ["--input", str(inp)]
@@ -778,6 +836,19 @@ def _run_auto_v3(adapter, argv):
         start_step = next((s for s in steps if s not in done), "audit")
     start_idx = steps.index(start_step) if start_step in steps else 0
 
+    prev_stdlib_env = os.environ.get("S11_STDLIB_ONLY")
+    if known.stdlib_only:
+        os.environ["S11_STDLIB_ONLY"] = "1"
+    try:
+        return _run_auto_v3_steps(adapter, w, extra_io, start_idx, known)
+    finally:
+        if prev_stdlib_env is None:
+            os.environ.pop("S11_STDLIB_ONLY", None)
+        else:
+            os.environ["S11_STDLIB_ONLY"] = prev_stdlib_env
+
+
+def _run_auto_v3_steps(adapter, w, extra_io, start_idx, known):
     def _step_ok(step_name, sub_argv):
         return run_cli(adapter, sub_argv)
 

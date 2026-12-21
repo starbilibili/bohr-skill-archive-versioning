@@ -318,25 +318,39 @@ def normalize(s, join=False):
     return " ".join(s.replace("\ue000", "" if join else "-").split()).casefold()
 
 
+def strip_fence_lines(s):
+    lines_kept = [
+        ln for ln in as_str(s).splitlines()
+        if not re.match(r"^[ \t]*(?:`{3,}|~{3,})[^\n]*$", ln)
+    ]
+    return "\n".join(lines_kept)
+
+
 def quote_in_text(quote, text):
     if not as_str(quote):
         return False
-    for join in (True, False):
-        bits = [
-            b.strip()
-            for b in re.split(r"\.{3,}|…", normalize(quote, join))
-            if b.strip()
-        ]
-        pos = 0
-        body = normalize(text, join)
-        for b in bits:
-            i = body.find(b, pos)
-            if i < 0:
-                break
-            pos = i + len(b)
-        else:
-            if bits:
-                return True
+    candidates = [as_str(quote)]
+    if re.search(r"^[ \t]*(?:`{3,}|~{3,})", as_str(quote), re.M):
+        stripped = strip_fence_lines(quote)
+        if stripped.strip():
+            candidates.append(stripped)
+    for cand_q in candidates:
+        for join in (True, False):
+            bits = [
+                b.strip()
+                for b in re.split(r"\.{3,}|…", normalize(cand_q, join))
+                if b.strip()
+            ]
+            pos = 0
+            body = normalize(text, join)
+            for b in bits:
+                i = body.find(b, pos)
+                if i < 0:
+                    break
+                pos = i + len(b)
+            else:
+                if bits:
+                    return True
     return False
 
 
@@ -1097,6 +1111,156 @@ def ris_records(s):
     return records
 
 
+def nbib_records(s):
+    records = []
+    cur = {}
+    last_key = None
+    tag_map = {
+        "PMID": "pmid",
+        "TI": "title",
+        "AB": "abstract",
+        "FAU": "authors",
+        "AU": "authors",
+        "DP": "year",
+        "JT": "journal",
+        "TA": "journal",
+        "AID": "aid",
+        "PMC": "pmc",
+    }
+    for raw_line in s.splitlines():
+        if not raw_line.strip():
+            if cur:
+                records.append(cur)
+                cur = {}
+                last_key = None
+            continue
+        m = re.match(r"^([A-Z]{2,4})\s*-\s*(.*)$", raw_line)
+        if m:
+            tag, val = m.group(1), m.group(2).strip()
+            if tag == "PMID" and cur:
+                records.append(cur)
+                cur = {}
+            key = tag_map.get(tag, tag.lower())
+            if tag == "DP":
+                ym = re.search(r"(?:19|20)\d{2}", val)
+                val = ym.group(0) if ym else val
+            if tag == "AID":
+                if "[doi]" in val.lower():
+                    cur["doi"] = re.sub(r"\s*\[doi\].*$", "", val, flags=re.I).strip()
+                last_key = None
+                continue
+            if key == "authors":
+                if tag == "AU" and cur.get("authors"):
+                    last_key = None
+                    continue
+                cur["authors"] = (cur["authors"] + "; " + val) if cur.get("authors") else val
+            else:
+                cur[key] = val
+            last_key = key
+        elif last_key and raw_line.startswith(("      ", "\t")) and raw_line.strip():
+            cur[last_key] = (cur.get(last_key, "") + " " + raw_line.strip()).strip()
+    if cur:
+        records.append(cur)
+    return records
+
+
+def xml_records(s):
+    import xml.etree.ElementTree as ET
+    clean_xml = re.sub(r"<!(?:DOCTYPE|ENTITY)\b[^>]*>", "", s, flags=re.I | re.S)
+    try:
+        root_el = ET.fromstring(clean_xml)
+    except ET.ParseError:
+        return [], False, []
+    def _tag(el):
+        return el.tag.split("}")[-1] if "}" in el.tag else el.tag
+    def _txt(el):
+        return " ".join("".join(el.itertext()).split())
+    articles = [el for el in root_el.iter() if _tag(el) in ("PubmedArticle", "MedlineCitation")]
+    # Deduplicate when PubmedArticle wraps MedlineCitation
+    if any(_tag(el) == "PubmedArticle" for el in articles):
+        articles = [el for el in root_el.iter() if _tag(el) == "PubmedArticle"]
+    if articles:
+        rows = []
+        for art in articles:
+            rec = {}
+            authors = []
+            for sub in art.iter():
+                t = _tag(sub)
+                if t == "PMID" and "pmid" not in rec:
+                    rec["pmid"] = _txt(sub)
+                elif t == "ArticleTitle" and "title" not in rec:
+                    rec["title"] = _txt(sub)
+                elif t == "AbstractText":
+                    prev = rec.get("abstract", "")
+                    part = _txt(sub)
+                    if part:
+                        rec["abstract"] = (prev + " " + part).strip() if prev else part
+                elif t == "Year" and "year" not in rec:
+                    ym = re.search(r"(?:19|20)\d{2}", _txt(sub))
+                    if ym:
+                        rec["year"] = ym.group(0)
+                elif t == "MedlineDate" and "year" not in rec:
+                    ym = re.search(r"(?:19|20)\d{2}", _txt(sub))
+                    if ym:
+                        rec["year"] = ym.group(0)
+                elif t == "Title" and "journal" not in rec:
+                    rec["journal"] = _txt(sub)
+                elif t == "ISOAbbreviation" and "journal" not in rec:
+                    rec["journal"] = _txt(sub)
+                elif t == "ArticleId" and sub.attrib.get("IdType") == "doi" and "doi" not in rec:
+                    rec["doi"] = _txt(sub)
+                elif t == "Author":
+                    ln = next((_txt(c) for c in sub if _tag(c) == "LastName"), "")
+                    fn = next((_txt(c) for c in sub if _tag(c) in ("ForeName", "Initials")), "")
+                    cn = next((_txt(c) for c in sub if _tag(c) == "CollectiveName"), "")
+                    nm = " ".join(x for x in (fn, ln) if x) or cn
+                    if nm:
+                        authors.append(nm)
+            if authors:
+                rec["authors"] = "; ".join(authors)
+            if rec:
+                rows.append(rec)
+        return rows, True, []
+    jats_articles = [el for el in root_el.iter() if _tag(el) == "article"]
+    if jats_articles:
+        rows = []
+        for art in jats_articles:
+            rec = {}
+            authors = []
+            for sub in art.iter():
+                t = _tag(sub)
+                if t == "article-title" and "title" not in rec:
+                    rec["title"] = _txt(sub)
+                elif t == "journal-title" and "journal" not in rec:
+                    rec["journal"] = _txt(sub)
+                elif t == "article-id" and sub.attrib.get("pub-id-type") == "doi" and "doi" not in rec:
+                    rec["doi"] = _txt(sub)
+                elif t == "year" and "year" not in rec:
+                    ym = re.search(r"(?:19|20)\d{2}", _txt(sub))
+                    if ym:
+                        rec["year"] = ym.group(0)
+                elif t == "abstract" and "abstract" not in rec:
+                    rec["abstract"] = _txt(sub)
+                elif t == "contrib" and sub.attrib.get("contrib-type", "author") == "author":
+                    nm = _txt(sub)
+                    if nm:
+                        authors.append(nm)
+            if authors:
+                rec["authors"] = "; ".join(authors)
+            if rec:
+                rows.append(rec)
+        if rows:
+            return rows, True, []
+    # Generic structured XML text lines
+    lines_out = []
+    for sub in root_el.iter():
+        if len(list(sub)) == 0:
+            v = _txt(sub)
+            if v:
+                lines_out.append(f"{_tag(sub)}: {v}")
+    return [], False, lines_out
+
+
 def body_chunks(a, pages, force_refs=False):
     refs = bool(force_refs)
     fence = False
@@ -1184,6 +1348,23 @@ def read_asset(p, a, stdlib):
             a["rows"] = ris_records(s)
             a["row_lines"] = list(range(1, 1 + len(a["rows"])))
             s = "\n".join(dump(x) for x in a["rows"])
+        elif ext == ".nbib":
+            a["rows"] = nbib_records(s)
+            a["row_lines"] = list(range(1, 1 + len(a["rows"])))
+            s = "\n".join(dump(x) for x in a["rows"])
+        elif ext == ".xml":
+            xrows, is_bib_xml, xlines = xml_records(s)
+            if xrows:
+                a["rows"] = xrows
+                a["row_lines"] = list(range(1, 1 + len(xrows)))
+                if is_bib_xml:
+                    a["role"] = "bibliography"
+                s = "\n".join(dump(x) for x in xrows)
+            elif xlines:
+                s = "\n".join(xlines)
+            else:
+                import html
+                s = html.unescape(re.sub("<[^>]*>", "\n", s))
         elif ext in (".md", ".markdown") and a["role"] in (
             "admin_version_note",
             "companion_metadata_table",
@@ -1275,12 +1456,30 @@ def read_asset(p, a, stdlib):
             raw_list = as_list(data) or (as_list(data.get("items")) if isinstance(data, dict) and isinstance(data.get("items"), list) else [])
             a["rows"] = [normalize_csl(r) for r in raw_list if isinstance(r, dict)]
             if a["rows"]:
+                is_csl = any(
+                    isinstance(r, dict)
+                    and (
+                        any(k in r for k in ("issued", "container-title", "DOI", "citation-key", "PMID"))
+                        or str(r.get("type") or "").lower() in ("article-journal", "book", "chapter", "paper-conference", "report", "thesis")
+                    )
+                    for r in raw_list
+                ) or bool(re.search(r"(?:^|[._-])(?:csl|bib|references?)(?:$|[._-])", p.stem, re.I))
+                if is_csl:
+                    a["role"] = "bibliography"
                 s = "\n".join(dump(x) for x in a["rows"])
                 a["row_lines"] = list(range(1, 1 + len(a["rows"])))
             elif isinstance(data, dict):
-                s = "\n".join(
-                    f"{k}: {v}" for k, v in data.items() if k not in TAX["skip_keys"]
-                )
+                flat_lines = []
+                def _emit_dict(d_obj):
+                    for k, v in d_obj.items():
+                        if str(k).lower() in TAX["skip_keys"]:
+                            continue
+                        if isinstance(v, dict):
+                            _emit_dict(v)
+                        else:
+                            flat_lines.append(f"{k}: {v}")
+                _emit_dict(data)
+                s = "\n".join(flat_lines)
         elif ext in (".html", ".htm"):
             import html
 

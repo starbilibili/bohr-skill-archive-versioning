@@ -5,7 +5,17 @@ from harness_core.bootstrap_skeleton import bootstrap_outputs
 from harness_core.skill_runner import StateManager
 
 
-def scan(root, exclude):
+def _in_materials_scope(rel, prefix, is_dir=False):
+    if not prefix or rel == ".":
+        return True
+    if rel == prefix or rel.startswith(prefix + "/"):
+        return True
+    if is_dir and prefix.startswith(rel + "/"):
+        return True
+    return False
+
+
+def scan(root, exclude, materials_prefix=None):
     real_root = absolute(root)
     stack = [root]
     files = []
@@ -18,19 +28,28 @@ def scan(root, exclude):
         try:
             m = p.lstat().st_mode
             if stat.S_ISDIR(m):
-                if rel != "." and rel in exclude:
+                if rel != "." and (
+                    rel in exclude
+                    or not _in_materials_scope(rel, materials_prefix, is_dir=True)
+                ):
                     continue
-                dirs[rel] = stat.S_IMODE(m)
+                if not materials_prefix or rel == "." or rel == materials_prefix or rel.startswith(materials_prefix + "/"):
+                    dirs[rel] = stat.S_IMODE(m)
                 if not (m & 0o444 and m & 0o111):
                     raise PermissionError()
                 with os.scandir(p) as it:
                     children = sorted([Path(e.path) for e in it], reverse=True)
-                if not children:
+                if not children and (not materials_prefix or rel == materials_prefix or rel.startswith(materials_prefix + "/")):
                     empty.append(rel)
                 stack.extend(children)
                 continue
             h = None
             extra = {}
+            if rel != "." and (
+                rel in exclude
+                or not _in_materials_scope(rel, materials_prefix, is_dir=False)
+            ):
+                continue
             if stat.S_ISLNK(m):
                 code = "skipped_symlink"
                 try:
@@ -40,8 +59,6 @@ def scan(root, exclude):
                 except (OSError, RuntimeError):
                     extra["symlink_escapes_root"] = True
                 extra["link"] = os.readlink(p)
-            elif rel != "." and rel in exclude:
-                continue
             else:
                 try:
                     h = sha(p)
@@ -117,7 +134,7 @@ def questions(case):
 
 def role(name):
     low = name.lower()
-    if low.endswith((".bib", ".ris")):
+    if low.endswith((".bib", ".ris", ".nbib", ".csl.json")):
         return "bibliography"
     if low.endswith((".zip", ".tar", ".tgz", ".tar.gz")):
         return "archive_container"
@@ -156,13 +173,34 @@ def main():
     mgr.record_step_ok(
         "bootstrap", artifacts={"result": "result.json"}, next_cmd=plan_cmd, case_id=cid
     )
-    exclude = [
-        str(p.relative_to(root)) for p in (casefile, task) if p.is_relative_to(root)
-    ]
-    for name in args.exclude or []:
-        if name != ".":
-            exclude.append(safe(name))
-    snap = scan(root, exclude)
+    real_root = absolute(root)
+    exclude_set = set()
+    for p in (casefile, task):
+        for cand_p, cand_r in ((p, root), (p.resolve(), real_root)):
+            if cand_p.is_relative_to(cand_r):
+                rel_ex = str(cand_p.relative_to(cand_r))
+                if rel_ex != ".":
+                    exclude_set.add(rel_ex)
+    for name in list(args.exclude or []) + as_list(case.get("exclude")) + as_list(case.get("control_files")):
+        s_name = str(name or "").strip().strip("/")
+        if s_name and s_name != ".":
+            exclude_set.add(safe(s_name))
+    exclude = sorted(exclude_set)
+    materials_prefix = None
+    for m_key in ("materials_dir", "materials_subdir", "materials_root"):
+        m_val = as_str(case.get(m_key)).strip().strip("/")
+        if not m_val or m_val == ".":
+            continue
+        for base_dir in (casefile.parent, root, real_root):
+            cand_dir = (base_dir / m_val).resolve()
+            if cand_dir.is_dir() and cand_dir.is_relative_to(real_root):
+                rel_mat = str(cand_dir.relative_to(real_root))
+                if rel_mat and rel_mat != ".":
+                    materials_prefix = rel_mat
+                    break
+        if materials_prefix:
+            break
+    snap = scan(root, exclude, materials_prefix=materials_prefix)
     issues = snap["boundaries"][:]
     assets = []
     chunks = []
@@ -252,6 +290,7 @@ def main():
         task_path=str(task),
         task_sha256=sha(task) if task.exists() else None,
         exclude=exclude,
+        materials_prefix=materials_prefix,
         snapshot_sha256=digest(snap),
         chunks_sha256=sha(w / "chunks.json"),
         assets=assets,

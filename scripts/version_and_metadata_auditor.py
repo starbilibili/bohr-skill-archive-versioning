@@ -31,34 +31,67 @@ def evidence(v=None, t="unknown", anchor="", quote=""):
 
 def bodies(w):
     chunks = defaultdict(list)
+    epoch = defaultdict(int)
+    in_ref_prev = defaultdict(bool)
     for x in lines(w / "chunks.json"):
-        if not x["in_references"]:
+        aid = x["asset_id"]
+        if x["in_references"]:
+            in_ref_prev[aid] = True
+        else:
+            if in_ref_prev[aid]:
+                epoch[aid] += 1
+                in_ref_prev[aid] = False
+            chunks[aid].append({**x, "_epoch": epoch[aid]})
+    return chunks
+
+
+def bib_bodies(w):
+    chunks = defaultdict(list)
+    for x in lines(w / "chunks.json"):
+        if x["in_references"]:
             chunks[x["asset_id"]].append(x)
     return chunks
 
 
 def verify_quote(chunks, anchor, q):
-    if not as_str(q).strip():
+    q_raw = as_str(q)
+    if not q_raw.strip():
         return False
+    q_cands = [q_raw]
+    if re.search(r"^[ \t]*(?:`{3,}|~{3,})", q_raw, re.M):
+        stripped = strip_fence_lines(q_raw)
+        if stripped.strip():
+            q_cands.append(stripped)
     for i, x in enumerate(chunks):
         if x["anchor"] != anchor:
             continue
-        # The match must start on this line. Never stitch across excluded sections.
+        # The match must start on this line. Never stitch across excluded reference sections.
         span = [x]
+        x_epoch = x.get("_epoch", 0)
         for nxt in chunks[i + 1 : i + 30]:
-            if nxt["page"] != x["page"] or nxt["line"] != span[-1]["line"] + 1:
+            if nxt.get("_epoch", 0) != x_epoch:
+                break
+            prev = span[-1]
+            if nxt["page"] == prev["page"]:
+                if nxt["line"] - prev["line"] > 40:
+                    break
+            elif nxt["page"] == prev["page"] + 1:
+                if nxt["line"] > 40:
+                    break
+            else:
                 break
             span.append(nxt)
         text = "\n".join(r["text"] for r in span)
-        for join in (True, False):
-            first = re.split(r"\.{3,}|…", normalize(q, join))[0].strip()
-            pos = normalize(text, join).find(first)
-            if (
-                first
-                and 0 <= pos < len(normalize(x["text"], join))
-                and quote_in_text(q, text)
-            ):
-                return True
+        for q_cand in q_cands:
+            for join in (True, False):
+                first = re.split(r"\.{3,}|…", normalize(q_cand, join))[0].strip()
+                pos = normalize(text, join).find(first)
+                if (
+                    first
+                    and 0 <= pos < len(normalize(x["text"], join))
+                    and quote_in_text(q_cand, text)
+                ):
+                    return True
     return False
 
 
@@ -92,7 +125,7 @@ def check_plan(v):
         check_plan(x)
 
 
-def fields(assets, chunks, plan, case, acc):
+def fields(assets, chunks, plan, case, acc, bib_chunks=None):
     records = {i: {f: evidence() for f in TAX["fields"]} for i in assets}
     warns = []
     hints = defaultdict(list)
@@ -188,7 +221,8 @@ def fields(assets, chunks, plan, case, acc):
             "admin_version_note",
         ):
             continue
-        byline = {x["line"]: x for x in chunks[i]}
+        src_chunks = bib_chunks.get(i, []) if (bib_chunks is not None and a["role"] == "bibliography") else chunks[i]
+        byline = {x["line"]: x for x in src_chunks}
         row_lines = a.get("row_lines")
         for idx, row in enumerate(as_list(a.get("rows"))):
             j = row_lines[idx] if (row_lines and idx < len(row_lines)) else (idx + (1 if a["role"] == "bibliography" else 2))
@@ -225,6 +259,32 @@ def fields(assets, chunks, plan, case, acc):
                 ):
                     records[target][f] = evidence(
                         v, "accompanying_table", byline[j]["anchor"], byline[j]["text"]
+                    )
+    for i, a in assets.items():
+        if a["role"] != "research_data" or not as_list(a.get("rows")):
+            continue
+        byline_data = {x["line"]: x for x in chunks[i]}
+        row_lines = a.get("row_lines")
+        for f in TAX["fields"]:
+            if records[i][f]["value"] is not None:
+                continue
+            vals = []
+            first_hit = None
+            for idx, row in enumerate(as_list(a.get("rows"))):
+                j = row_lines[idx] if (row_lines and idx < len(row_lines)) else (idx + 2)
+                for k, v in row.items():
+                    if field(k) == f and not isinstance(v, (dict, list)):
+                        sv = as_str(v).strip()
+                        if sv:
+                            vals.append(sv)
+                            if first_hit is None and j in byline_data:
+                                first_hit = (sv, byline_data[j])
+            uniq_vals = list(dict.fromkeys(vals))
+            if len(uniq_vals) == 1 and first_hit is not None:
+                sv, chunk_row = first_hit
+                if quote_in_text(sv, chunk_row["text"]):
+                    records[i][f] = evidence(
+                        sv, "file_content", chunk_row["anchor"], chunk_row["text"]
                     )
     for i, md in records.items():
         for alias in hints["aliases"]:
@@ -405,7 +465,8 @@ def build(w, inv, plan, acc=None):
     require(sha(w / "chunks.json") == inv["chunks_sha256"], "chunks drift")
     assets = {x["asset_id"]: x for x in inv["assets"]}
     chunks = bodies(w)
-    md, warns, primary, hints, pairs = fields(assets, chunks, plan, case, acc)
+    b_chunks = bib_bodies(w)
+    md, warns, primary, hints, pairs = fields(assets, chunks, plan, case, acc, bib_chunks=b_chunks)
     groups = defaultdict(list)
     byname = defaultdict(list)
     for i, a in assets.items():
@@ -418,7 +479,7 @@ def build(w, inv, plan, acc=None):
             )
         ):
             groups[(bool(a.get("parent_archive_id")), a["sha256"])].append(i)
-            byname[Path(a["relpath"]).name.casefold()].append(i)
+            byname[(a.get("parent_archive_id") or "", Path(a["relpath"]).name.casefold())].append(i)
 
     def version(i):
         return tuple(map(int, re.findall(r"\d+", str(md[i]["version_label"]["value"]))))
@@ -573,8 +634,15 @@ def build(w, inv, plan, acc=None):
             continue
 
         def identifier(i, f):
-            v = str(md[i][f]["value"] or "").lower()
-            return re.sub(r"v\d+$", "", v) if f == "arxiv" else v
+            v = str(md[i][f]["value"] or "").strip().lower()
+            if not v:
+                return ""
+            if f == "arxiv":
+                v = re.sub(r"^(?:https?://arxiv\.org/(?:abs|pdf)/|arxiv:\s*)", "", v)
+                return re.sub(r"(?:\.pdf|v\d+)$", "", v)
+            if f == "doi":
+                return re.sub(r"^(?:https?://(?:dx\.)?doi\.org/|doi:\s*)", "", v)
+            return v
 
         shared = any(
             identifier(u, f) and identifier(u, f) == identifier(v, f)
@@ -607,7 +675,7 @@ def build(w, inv, plan, acc=None):
             heur_rel,
             dict(jaccard=score, shared_id=shared, versions=[version(u), version(v)]),
         )
-    for name, ids in byname.items():
+    for (_, name), ids in byname.items():
         for u, v in combinations(dict.fromkeys(refs.get(i, i) for i in ids), 2):
             if not any(
                 {u, v} == {e["from"], e["to"]} and e["relation"] in ("supersedes", "derived_revision")

@@ -78,7 +78,7 @@ def brief(r, status):
         f"哈希匹配率 {rb['hash_match_rate']}，核验句链 {len(r['claims'])} 条。",
         "版本裁决、冲突处置与异常边界见报告第三至六章。",
     ]
-    gaps = [str(x) for x in (r["blocking_issues"] or r["uncertainty"])[:3]]
+    gaps = [str(x).rstrip("。；; ") for x in (r["blocking_issues"] or r["uncertainty"])[:3] if str(x).strip()]
     return compile_final_reply_brief(
         status=status,
         deliverables=["$O/" + n for n in OUT] + ["$O/archive_tree/"],

@@ -1,4 +1,4 @@
-# 科研资料归档和版本交接 1.1（Card A 底座）
+# 科研资料归档和版本交接（Card A 底座 · 零摩擦单入口）
 
 使用 Python 3.9+，无需安装依赖、网络、账号或外部数据。脚本和数据字典随包提供，MIT 授权。
 在根目录运行 `python3 -B examples/run_minimal_demo.py --keep` 即可查看合成演练。
@@ -7,7 +7,7 @@
 ## 单入口工作流（推荐）
 
 I 为只读材料库，包含 case.json 和 task.md。W 和 O 必须是独立的空目录。
-`scripts/skill_runner.py` 是单入口状态机：bootstrap 立即落盘契约合法的 partial
+`scripts/skill_runner.py` 是单入口状态机：支持一键 `run-auto` 全链路跑通 8 门禁（自动无占位规划、表格/正文取证、`<= 72,000 B` 双层保真压缩与 `_index/result_full.json` 留底）；`bootstrap` 立即落盘契约合法的 partial
 result.json、partial_diagnostics.json、state.json 与 final_reply_brief.md；
 plan --emit-skeleton 预填真实资产 ID、别名、目录模板与问题匹配锚点。
 校验一次聚合全部错误（error_details 含 path/fix_hint），inspect 输出 <= 3200 字符，
@@ -77,5 +77,5 @@ O 中 archive_tree/ 存放可交接实体与 _index。七份核心交付文件�
 PDF 最多解析 48 MB，其他普通正文最多 12 MB。超限仍流式哈希，解析缺口显式记录。
 可选 PDF 后端依次为 fitz、pdftotext、pypdf、pdfminer、pdfplumber。--stdlib-only 仅用内置解析器。
 内置支持常见文本流及部分空密码文档，复杂字体、扫描图像、特殊加密需人工核实。
-YAML 按文本键值读取。契约校验覆盖本地引用、类型、必需项、枚举、组合和常见约束，未知注解列作提示。
+支持 `.bib`/`.ris`/`.nbib`/PubMed&JATS XML/CSL-JSON/`.jsonl` 解析与书目隔离、`materials_dir` 范围盘点、同参考区跨空行/围栏引句核验及 YAML 键值读取；契约校验覆盖本地引用、类型、必需项、枚举、组合和常见约束。
 脚本不能判定专业语义真伪。查证方法与报告复核表见 resources。更新字典后须从快照起重新运行。

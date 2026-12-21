@@ -30,7 +30,7 @@ def snapshot(inv):
         "control drift",
     )
     require(
-        digest(scan(Path(inv["input"]), inv["exclude"])) == inv["snapshot_sha256"],
+        digest(scan(Path(inv["input"]), inv["exclude"], materials_prefix=inv.get("materials_prefix"))) == inv["snapshot_sha256"],
         "source drift HASH_MISMATCH_ABORT",
     )
 

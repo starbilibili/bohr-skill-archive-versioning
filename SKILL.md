@@ -30,7 +30,7 @@ python3 -B "$S/scripts/skill_runner.py" run-auto --work "$W" --input "$I" --outp
 ```
 
 - 路径兜底：独立命令须含 `export S="${S:-${SKILL_DIR:-/skills/weekly-skill}}"`
-- 透传参数：`--case`/`--task`
+- 透传：`--case`/`--task`，支持 `materials_dir`
 - 无 PDF 依赖加 `--stdlib-only`
 - 自动规划：无人工 `plan.json` 时自动生成无占位规划
 - 自动取证：按 `question_matches` 选非参考区整行原句
@@ -96,7 +96,7 @@ python3 -B "$S/scripts/skill_runner.py" run-auto --work "$W" --input "$I" --outp
   - `final_reply_brief.md`
   - `gate_report.json`
   - `archive_tree/`
-- 终答规范：按 `final_reply_brief.md` 原样交付，不回显全量报告
+- 终答：按 `final_reply_brief.md` 原样交付
 
 ---
 
@@ -144,7 +144,7 @@ python3 -B "$S/scripts/skill_runner.py" run-auto --work "$W" --input "$I" --outp
 - 参差 CSV / 多编码：记 `ragged_table_warning`/`decoded_as:*`，留原行
 - 同名异质：强制隔离 `_conflicts/`
 - 版本环：标歧义或阻断环
-- 多格式支持：`.bib`/`.ris`/CSL/`.jsonl`
+- 多格式：`.bib`/`.ris`/`.nbib`/XML/CSL/`.jsonl`
 - 支持 `.xlsx`/`.docx`，书目禁引
 - 缺契约：回退 `result_fallback`
 - 缺证/退 2：`unknown (L2/L3)`，守 `<= 72KB`
